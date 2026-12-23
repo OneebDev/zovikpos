@@ -28,10 +28,20 @@ const OrderTrackingPage = () => {
   const { trackingToken } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const tableRounds = location.state?.tableRounds || [];
-
   const [order, setOrder] = useState(null);
   const [sessionOrders, setSessionOrders] = useState([]);
+  const tableRounds = location.state?.tableRounds?.length > 1
+    ? location.state.tableRounds
+    : sessionOrders.filter((o) => !['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.status));
+
+  useEffect(() => {
+    if (!order?.sessionId || sessionOrders.length > 1) return;
+    api.get('/orders/my-orders').then((res) => {
+      const list = Array.isArray(res.data?.orders) ? res.data.orders : (Array.isArray(res.data) ? res.data : []);
+      const sameSession = list.filter((o) => o.sessionId === order.sessionId && !['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.status));
+      if (sameSession.length > 1) setSessionOrders(sameSession);
+    }).catch(() => {});
+  }, [order?.sessionId, sessionOrders.length]);
   const displayTableLabel = resolveTableLabel({
     tableLabel: order?.tableLabel,
     tableNumber: order?.tableNumber,

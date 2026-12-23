@@ -8,6 +8,7 @@ const {
   transferSingleOrderTable,
   deleteOrder,
   bulkDeleteOrders,
+  getTableOpenOrderCount,
 } = require('../controllers/orderController');
 const {
   createModification,
@@ -37,6 +38,8 @@ const {
 } = require('../schemas/apiSchemas');
 
 const router = express.Router();
+
+router.get('/table-open-count/:tableId', getTableOpenOrderCount);
 
 router.use(sessionActivityMiddleware);
 

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import DemoStatusBadge from './DemoStatusBadge';
 import AppBackground from './common/AppBackground';
+import DateTimePicker from './common/DateTimePicker';
 import { paymentMethodLabel } from '../utils/paymentMethods';
 import { isOrderDeletedEvent, mergeOrderList, mergeOrderRecord, orderStoreFromList, removeDeletedOrders, stableOrderSort } from '../utils/liveOrderStore';
 
@@ -47,6 +48,9 @@ const VendorDashboard = ({ user }) => {
 
   // Receipt Modal viewer state
   const [selectedOrder, setSelectedOrder] = useState(null);
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyFrom, setHistoryFrom] = useState('');
+  const [historyTo, setHistoryTo] = useState('');
 
   // Menu item CRUD modal states
   const [showModal, setShowModal] = useState(false); // false, 'add', 'edit'
@@ -875,6 +879,7 @@ const VendorDashboard = ({ user }) => {
             {[
               { id: 'verification', label: 'Payment Verifications (Hotkey 1)', count: verificationOrders.length },
               { id: 'active', label: 'Audit Order Queue (Hotkey 2)', count: activeOrders.length },
+              { id: 'history', label: 'Completed History', count: orders.filter((o) => o.status === 'COMPLETED').length },
               { id: 'menu', label: 'Menu Availability (Hotkey 3)', count: null },
             ].map((tab) => (
               <button
@@ -1471,6 +1476,252 @@ const VendorDashboard = ({ user }) => {
         )}
 
         {/* ── TAB 3: MENU AVAILABILITY (SHARED ENHANCED ADMIN MENU VIEW) ──────────── */}
+        {/* ── TAB 3B: COMPLETED HISTORY & REPRINT RECEIPT ────────────────────── */}
+        {activeTab === 'history' && (() => {
+          const fromTs = historyFrom ? new Date(historyFrom).getTime() : null;
+          const toTs = historyTo ? new Date(historyTo).getTime() : null;
+          const q = historySearch.trim().toLowerCase();
+
+          const matchesFilter = (ord) => {
+            const ts = new Date(ord.completedAt || ord.updatedAt || ord.createdAt).getTime();
+            if (fromTs && ts < fromTs) return false;
+            if (toTs && ts > toTs) return false;
+            if (q) {
+              const tbl = resolveTableLabel(ord).toLowerCase();
+              const cname = String(ord.user?.name || '').toLowerCase();
+              const cemail = String(ord.customerEmail || ord.user?.email || '').toLowerCase();
+              const onum = String(ord.orderNumber || '').toLowerCase();
+              if (!tbl.includes(q) && !cname.includes(q) && !cemail.includes(q) && !onum.includes(q)) return false;
+            }
+            return true;
+          };
+
+          const completedOrders = orders.filter((o) => o.status === 'COMPLETED' && matchesFilter(o));
+          const cancelledInRange = orders.filter((o) => ['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.status) && matchesFilter(o));
+
+          const tableSummaryMap = {};
+          for (const ord of completedOrders) {
+            const tbl = resolveTableLabel(ord);
+            if (!tableSummaryMap[tbl]) tableSummaryMap[tbl] = { tableLabel: tbl, ordersCount: 0, cancelledCount: 0, totalSales: 0, items: {} };
+            tableSummaryMap[tbl].ordersCount += 1;
+            tableSummaryMap[tbl].totalSales += Number(ord.total || 0);
+            for (const it of ord.orderItems || []) {
+              const name = it.nameSnapshot || it.menuItem?.name || 'Item';
+              if (String(it.prepStatus || '').toUpperCase() === 'CANCELLED') {
+                tableSummaryMap[tbl].cancelledCount += it.quantity || 1;
+              } else {
+                tableSummaryMap[tbl].items[name] = (tableSummaryMap[tbl].items[name] || 0) + (it.quantity || 1);
+              }
+            }
+          }
+          for (const ord of cancelledInRange) {
+            const tbl = resolveTableLabel(ord);
+            if (!tableSummaryMap[tbl]) tableSummaryMap[tbl] = { tableLabel: tbl, ordersCount: 0, cancelledCount: 0, totalSales: 0, items: {} };
+            tableSummaryMap[tbl].cancelledCount += 1;
+          }
+          const todayTableSales = Object.values(tableSummaryMap).sort((a, b) => b.totalSales - a.totalSales);
+          const todayGrandTotal = todayTableSales.reduce((s, t) => s + t.totalSales, 0);
+
+          const groupedHistory = Object.values(
+            completedOrders.reduce((acc, ord) => {
+              const key = ord.sessionId || `order_${ord.id}`;
+              if (!acc[key]) {
+                acc[key] = {
+                  key,
+                  tableLabel: resolveTableLabel(ord),
+                  customerName: ord.user?.name || 'Guest',
+                  customerEmail: ord.customerEmail || ord.user?.email || '',
+                  rounds: [],
+                  totalAmount: 0,
+                  latestAt: ord.completedAt || ord.updatedAt || ord.createdAt,
+                };
+              }
+              acc[key].rounds.push(ord);
+              acc[key].totalAmount += Number(ord.total || 0);
+              return acc;
+            }, {})
+          );
+
+          return (
+            <div className="space-y-5">
+              {/* Filter Bar: Quick Presets + Customer / Table + Date & Time (Hours/Min/Sec) */}
+              <div className="p-4 bg-[var(--card-bg)] border border-[var(--border-color)] rounded-2xl space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] font-bold uppercase text-[var(--text-muted)] mr-1">Quick Range:</span>
+                  {[
+                    { label: 'Last 1 Hr', mins: 60 },
+                    { label: 'Today', today: true },
+                    { label: 'Last 24 Hrs', mins: 1440 },
+                    { label: 'Last 7 Days', mins: 10080 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        const fmt = (d) => {
+                          const p = (n) => String(n).padStart(2, '0');
+                          return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+                        };
+                        const now = new Date();
+                        const start = preset.today
+                          ? new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0)
+                          : new Date(now.getTime() - preset.mins * 60000);
+                        setHistoryFrom(fmt(start));
+                        setHistoryTo(fmt(now));
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-color)] hover:bg-[var(--sb-primary)]/15 border border-[var(--border-color)] hover:border-[var(--sb-primary)]/40 text-[11px] font-bold text-[var(--text-main)] cursor-pointer transition-all"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-[var(--text-muted)] mb-1">Customer / Table / Order</label>
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="Search Table 3, name, email..."
+                    className="w-full px-3 py-2 rounded-xl bg-[var(--bg-color)] border border-[var(--border-color)] text-xs text-[var(--text-main)]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-[var(--text-muted)] mb-1">From (Date &amp; Time)</label>
+                  <DateTimePicker value={historyFrom} onChange={setHistoryFrom} placeholder="Select start date & time" />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase text-[var(--text-muted)] mb-1">To (Date &amp; Time)</label>
+                  <DateTimePicker value={historyTo} onChange={setHistoryTo} placeholder="Select end date & time" />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => { setHistorySearch(''); setHistoryFrom(''); setHistoryTo(''); }}
+                  className="px-4 py-2 rounded-xl bg-[var(--bg-color)] hover:bg-[var(--border-color)] border border-[var(--border-color)] text-xs font-bold text-[var(--text-main)] cursor-pointer"
+                >
+                  Clear Filters
+                </button>
+                </div>
+              </div>
+
+              {todayTableSales.length > 0 && (
+                <div className="p-4 bg-[var(--card-bg)] border border-emerald-500/30 rounded-2xl space-y-3 shadow-md">
+                  <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2">
+                    <h4 className="font-extrabold text-[var(--text-main)] text-xs uppercase tracking-wider font-mono">
+                      Table Sales &amp; Items Summary
+                    </h4>
+                    <span className="text-xs font-extrabold text-emerald-400 font-mono">
+                      Grand Total: Rs. {todayGrandTotal.toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {todayTableSales.map((t) => {
+                      const itemEntries = Object.entries(t.items);
+                      return (
+                        <div key={t.tableLabel} className="p-3 bg-[var(--bg-color)] rounded-xl border border-[var(--border-color)] space-y-2 text-xs">
+                          <div className="flex justify-between items-center">
+                            <div>
+                              <strong className="text-[var(--text-main)] block">{t.tableLabel}</strong>
+                              <span className="text-[10px] text-[var(--text-muted)] font-mono">
+                                {t.ordersCount} completed • <span className="text-rose-400">{t.cancelledCount} cancelled</span>
+                              </span>
+                            </div>
+                            <span className="font-extrabold text-emerald-400 font-mono">Rs. {t.totalSales.toFixed(0)}</span>
+                          </div>
+                          {itemEntries.length > 0 && (
+                            <div className="pt-1.5 border-t border-[var(--border-color)] text-[10px] text-[var(--text-muted)] space-y-0.5 max-h-24 overflow-y-auto">
+                              {itemEntries.map(([name, qty]) => (
+                                <div key={name} className="flex justify-between">
+                                  <span className="truncate pr-2">{qty} &times; {name}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {groupedHistory.length === 0 ? (
+                <div className="col-span-full py-16 text-center bg-[var(--card-bg)]/60 border border-[var(--border-color)] border-dashed rounded-3xl">
+                  <FileText className="w-12 h-12 text-slate-600 mx-auto mb-3" />
+                  <p className="text-sm font-bold text-[var(--text-main)]">No Completed Orders Yet</p>
+                  <p className="text-xs text-[var(--text-muted)] mt-1">Completed orders and table receipts will appear here for reprinting.</p>
+                </div>
+              ) : (
+                groupedHistory.map((grp) => (
+                  <div key={grp.key} className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-2xl p-5 flex flex-col justify-between space-y-4 shadow-lg">
+                    <div className="space-y-3">
+                      <div className="flex justify-between items-center border-b border-[var(--border-color)] pb-2.5">
+                        <div>
+                          <span className="text-[10px] text-[var(--text-muted)] font-mono uppercase">
+                            {grp.rounds.length > 1 ? `${grp.rounds.length} Rounds` : (grp.rounds[0].orderNumber || `#${grp.rounds[0].id}`)}
+                          </span>
+                          <h4 className="font-extrabold text-[var(--text-main)] text-base">{grp.tableLabel}</h4>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-lg text-[10px] font-extrabold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 uppercase">
+                          COMPLETED
+                        </span>
+                      </div>
+                      <div className="p-3 bg-[var(--bg-color)] rounded-xl border border-[var(--border-color)] space-y-1 text-xs">
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-muted)]">Customer:</span>
+                          <strong className="text-[var(--text-main)]">{grp.customerName}</strong>
+                        </div>
+                        {grp.customerEmail && (
+                          <div className="flex justify-between">
+                            <span className="text-[var(--text-muted)]">Email:</span>
+                            <span className="text-[var(--text-main)] font-mono text-[11px]">{grp.customerEmail}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between">
+                          <span className="text-[var(--text-muted)]">Date:</span>
+                          <span className="text-[var(--text-muted)] font-mono text-[11px]">{new Date(grp.latestAt).toLocaleString()}</span>
+                        </div>
+                      </div>
+                      <div className="flex justify-between items-center pt-1">
+                        <button
+                          onClick={() => setSelectedOrder(grp.rounds[0])}
+                          className="text-xs text-orange-400 hover:text-orange-300 font-bold flex items-center space-x-1 cursor-pointer"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                          <span>View Details</span>
+                        </button>
+                        <span className="text-base font-extrabold text-emerald-400 font-mono">Rs. {grp.totalAmount.toFixed(2)}</span>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        const rowsHtml = grp.rounds.map((r, idx) => {
+                          const hdr = grp.rounds.length > 1 ? `<tr><td colspan="2" style="padding:6px 0;font-weight:bold;border-top:1px dashed #ccc">Round ${idx + 1}: ${r.orderNumber || `#${r.id}`}</td></tr>` : '';
+                          const items = (r.orderItems || []).map((it) => {
+                            const isCancelled = String(it.prepStatus || '').toUpperCase() === 'CANCELLED';
+                            const st = isCancelled ? 'text-decoration:line-through;opacity:0.5;' : '';
+                            return `<tr style="${st}"><td>${it.quantity} x ${it.nameSnapshot || it.menuItem?.name || 'Item'}${isCancelled ? ' (CANCELLED)' : ''}</td><td style="text-align:right">Rs ${Number((it.priceSnapshot ?? it.price ?? 0) * it.quantity).toFixed(0)}</td></tr>`;
+                          }).join('');
+                          return hdr + items;
+                        }).join('');
+                        const win = window.open('', '_blank', 'width=420,height=640');
+                        if (win) {
+                          win.document.write(`<html><head><title>Receipt ${grp.tableLabel}</title><style>body{font-family:monospace;padding:20px;color:#111}h2,p{margin:4px 0;text-align:center}table{width:100%;border-collapse:collapse;margin:12px 0;font-size:13px}td{padding:4px 0}.tot{border-top:2px solid #111;padding-top:8px;font-size:16px;font-weight:bold;display:flex;justify-content:space-between}</style></head><body><h2>ZovikPOS Receipt (Reprint)</h2><p>${grp.tableLabel} &bull; ${grp.customerName}</p><p>${new Date(grp.latestAt).toLocaleString()}</p><table>${rowsHtml}</table><div class="tot"><span>TOTAL</span><span>Rs ${grp.totalAmount.toFixed(2)}</span></div><script>window.print();</script></body></html>`);
+                          win.document.close();
+                        }
+                      }}
+                      className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold shadow-md transition-all cursor-pointer flex items-center justify-center space-x-1.5"
+                    >
+                      <Printer className="w-4 h-4" />
+                      <span>Reprint Receipt</span>
+                    </button>
+                  </div>
+                ))
+              )}
+              </div>
+            </div>
+          );
+        })()}
+
         {activeTab === 'menu' && (
           <AdminMenuView inventory={menu} onRefresh={fetchMenu} showToast={showToast} />
         )}

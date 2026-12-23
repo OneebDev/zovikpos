@@ -485,6 +485,23 @@ const CustomerCartPage = ({ user }) => {
     }
   };
 
+  useEffect(() => {
+    if (!error || !error.includes('5 open orders') || !tableId) return undefined;
+    const socket = getSocket();
+    if (!socket) return undefined;
+    const handleOrderUpdate = async (updated) => {
+      if (updated?.tableId && Number(updated.tableId) !== Number(tableId)) return;
+      if (['COMPLETED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED', 'REFUNDED'].includes(updated?.status)) {
+        try {
+          const res = await api.get(`/orders/table-open-count/${tableId}`);
+          if (Number(res.data?.count || 0) < 5) setError('');
+        } catch {}
+      }
+    };
+    socket.on('order:update', handleOrderUpdate);
+    return () => socket.off('order:update', handleOrderUpdate);
+  }, [error, tableId]);
+
   // ─── Place order ─────────────────────────────────────────────────────────
   const executeOrderPlacement = async (overrideMethod, overrideTxId, autoCheckoutDone = true) => {
     setError('');
@@ -572,6 +589,15 @@ const CustomerCartPage = ({ user }) => {
     }
 
     if (isOnline) {
+      if (tableId) {
+        try {
+          const countRes = await api.get(`/orders/table-open-count/${tableId}`);
+          if (Number(countRes.data?.count || 0) >= 5) {
+            setError('This table already has 5 open orders. Please wait for them to be completed before placing a new one.');
+            return;
+          }
+        } catch {}
+      }
       setShowOnlinePaymentModal(true);
       return;
     }
@@ -585,7 +611,8 @@ const CustomerCartPage = ({ user }) => {
       // 1. Create order in PAYMENT_PENDING state
       const placedOrder = await executeOrderPlacement(walletProvider, null, false);
       if (!placedOrder?.id) {
-        throw new Error('Failed to create order before initiating payment.');
+        setShowOnlinePaymentModal(false);
+        return;
       }
 
       // 2. Request PayFast Sandbox signed parameters

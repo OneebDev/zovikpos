@@ -1324,7 +1324,24 @@ const bulkDeleteOrders = async (req, res) => {
   }
 };
 
+const getTableOpenOrderCount = async (req, res) => {
+  try {
+    const tableId = parseInt(req.params.tableId, 10);
+    if (!tableId || Number.isNaN(tableId)) return res.json({ count: 0 });
+    const count = await prisma.order.count({
+      where: {
+        tableId,
+        status: { notIn: ['COMPLETED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED', 'REFUNDED'] },
+      },
+    });
+    return res.json({ count });
+  } catch (err) {
+    return res.json({ count: 0 });
+  }
+};
+
 module.exports = {
+  getTableOpenOrderCount,
   createOrder,
   updateOrderStatus,
   getAllOrders,
