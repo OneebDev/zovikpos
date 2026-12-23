@@ -212,6 +212,81 @@ const calculateETA = async (items) => {
   }
 };
 
+/**
+ * Recalculates and persists AI ETA for an existing active order after items are added or cancelled.
+ * Preserves existing preparation progress (does NOT reset order.createdAt or overwrite actualTime)
+ * and accounts only for remaining active (non-CANCELLED, non-READY, non-SERVED, non-HELD) items.
+ * Never modifies or retrains the FastAPI AI model.
+ */
+const recalculateOrderETA = async (orderId, options = {}) => {
+  const numericOrderId = parseInt(orderId, 10);
+  if (!Number.isInteger(numericOrderId) || numericOrderId <= 0) return null;
+
+  const order = await prisma.order.findUnique({
+    where: { id: numericOrderId },
+    include: {
+      orderItems: true,
+      etaPrediction: true,
+    },
+  });
+  if (!order) return null;
+
+  // Only include items that still need kitchen preparation
+  const remainingItems = (order.orderItems || []).filter(
+    (oi) => !['CANCELLED', 'READY', 'SERVED', 'HELD'].includes(oi.prepStatus)
+  );
+
+  // If all remaining items are ready/served/cancelled, keep existing ETA unchanged
+  if (remainingItems.length === 0) {
+    return order.etaPrediction;
+  }
+
+  const etaInput = remainingItems.map((oi) => ({
+    menuItemId: oi.menuItemId,
+    quantity: oi.quantity,
+  }));
+
+  const etaResult = await calculateETA(etaInput);
+
+  // Preserve elapsed time already spent preparing so existing prep progress is respected
+  const nowMs = Date.now();
+  const startedMs = new Date(order.createdAt).getTime();
+  const elapsedMinutes = Math.max(0, (nowMs - startedMs) / 60000);
+  const effectiveAdjustedEta = Math.min(
+    MAX_ETA_MINUTES,
+    Math.max(
+      options.preserveMinimum ? (order.etaPrediction?.adjustedEta || 0) : 0,
+      Math.round((elapsedMinutes + etaResult.adjustedEta) / 5) * 5
+    )
+  );
+
+  // If order hasn't been completed yet, update its ETAPrediction in place
+  const savedEta = await prisma.eTAPrediction.upsert({
+    where: { orderId: order.id },
+    update: {
+      baseEta: etaResult.baseEta,
+      adjustedEta: order.status === 'PREPARING' ? Math.max(etaResult.adjustedEta, effectiveAdjustedEta) : etaResult.adjustedEta,
+      queueLength: etaResult.queueLength,
+      kitchenLoad: etaResult.kitchenLoad,
+      peakHour: etaResult.isPeakHour,
+      historicalDelay: etaResult.historicalDelay,
+      // Explicitly preserve existing actualTime
+    },
+    create: {
+      orderId: order.id,
+      baseEta: etaResult.baseEta,
+      adjustedEta: etaResult.adjustedEta,
+      queueLength: etaResult.queueLength,
+      kitchenLoad: etaResult.kitchenLoad,
+      peakHour: etaResult.isPeakHour,
+      historicalDelay: etaResult.historicalDelay,
+    },
+  });
+
+  return savedEta;
+};
+
 module.exports = {
-  calculateETA
+  calculateETA,
+  recalculateOrderETA,
 };

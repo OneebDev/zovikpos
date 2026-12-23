@@ -168,6 +168,10 @@ const AdminOrdersView = ({ selectedBranchId = 'all', onRefresh, showToast }) => 
     };
     socket.on('order:new', refreshOnOrderEvent);
     socket.on('order:update', refreshOnOrderEvent);
+    socket.on('order:modification', refreshOnOrderEvent);
+    socket.on('order:items_added', refreshOnOrderEvent);
+    socket.on('order:cancellation_request', refreshOnOrderEvent);
+    socket.on('order:cancellation_decision', refreshOnOrderEvent);
     socket.on('disconnect', handleDisconnect);
     socket.on('connect', handleConnect);
     if (wasDisconnected) handleDisconnect();
@@ -176,6 +180,10 @@ const AdminOrdersView = ({ selectedBranchId = 'all', onRefresh, showToast }) => 
       clearSafetyPoll();
       socket.off('order:new', refreshOnOrderEvent);
       socket.off('order:update', refreshOnOrderEvent);
+      socket.off('order:modification', refreshOnOrderEvent);
+      socket.off('order:items_added', refreshOnOrderEvent);
+      socket.off('order:cancellation_request', refreshOnOrderEvent);
+      socket.off('order:cancellation_decision', refreshOnOrderEvent);
       socket.off('disconnect', handleDisconnect);
       socket.off('connect', handleConnect);
     };

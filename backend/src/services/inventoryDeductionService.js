@@ -161,6 +161,13 @@ const deductInventoryForConfirmedOrder = async (orderId, userId = null, tx = nul
     const itemsToEmit = [];
 
     for (const orderItem of order.orderItems) {
+      // Skip items already deducted, still HELD awaiting payment, or CANCELLED
+      if (orderItem.inventoryDeductedAt || ['HELD', 'CANCELLED'].includes(orderItem.prepStatus)) {
+        continue;
+      }
+      if (existingUsageLogs.some((l) => l.orderItemId === orderItem.id)) {
+        continue;
+      }
       const menuItem = orderItem.menuItem;
       const itemQty = orderItem.quantity;
       if (!menuItem) continue;
@@ -180,6 +187,10 @@ const deductInventoryForConfirmedOrder = async (orderId, userId = null, tx = nul
 
       // If cookToOrderDeduct <= 0, no raw ingredients need to be deducted
       if (cookToOrderDeduct <= 0) {
+        await db.orderItem.update({
+          where: { id: orderItem.id },
+          data: { inventoryDeductedAt: new Date() },
+        });
         continue;
       }
 
@@ -310,6 +321,11 @@ const deductInventoryForConfirmedOrder = async (orderId, userId = null, tx = nul
           console.warn(`[InventoryDeduction] No recipe or name match for "${orderItem.nameSnapshot || menuItem?.name}" in Order #${order.orderNumber}. Skipping stock deduction for this item.`);
         }
       }
+
+      await db.orderItem.update({
+        where: { id: orderItem.id },
+        data: { inventoryDeductedAt: new Date() },
+      });
     }
 
     // Record atomic idempotency status history entry (Rule 3)
@@ -553,8 +569,425 @@ const restoreInventoryForOrder = async (orderId, userId = null, reason = 'Order 
   return { success: true, message: result.message };
 };
 
+/**
+ * Deducts inventory ONLY for specific newly confirmed OrderItem IDs on an existing order.
+ * Strictly idempotent at the orderItemId level (checks inventoryDeductedAt & USAGE logs).
+ * Does NOT touch previously deducted order items.
+ */
+const deductInventoryForOrderItems = async (orderId, orderItemIds = [], userId = null, tx = null) => {
+  const uniqueIds = [...new Set((orderItemIds || []).map((id) => parseInt(id, 10)).filter((n) => Number.isInteger(n) && n > 0))];
+  if (uniqueIds.length === 0) {
+    return { success: true, message: 'No items to deduct.', itemsToEmit: [], deductedOrderItemIds: [] };
+  }
+
+  const runDeduction = async (db) => {
+    const order = await db.order.findUnique({
+      where: { id: parseInt(orderId, 10) },
+      include: {
+        orderItems: {
+          where: { id: { in: uniqueIds } },
+          include: {
+            menuItem: {
+              include: {
+                recipeItems: {
+                  include: { inventoryItem: true },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!order) {
+      throw new Error(`Order #${orderId} not found for incremental inventory deduction.`);
+    }
+
+    const existingUsageLogs = await db.inventoryLog.findMany({
+      where: {
+        orderId: order.id,
+        orderItemId: { in: uniqueIds },
+        type: 'USAGE',
+      },
+      select: { orderItemId: true },
+    });
+    const alreadyLoggedItemIds = new Set(existingUsageLogs.map((l) => l.orderItemId).filter(Boolean));
+
+    const eligibleItems = order.orderItems.filter(
+      (oi) => !oi.inventoryDeductedAt && !alreadyLoggedItemIds.has(oi.id) && oi.prepStatus !== 'CANCELLED'
+    );
+
+    if (eligibleItems.length === 0) {
+      return { success: true, message: 'Selected items already deducted.', itemsToEmit: [], deductedOrderItemIds: [] };
+    }
+
+    const targetInvItemIds = new Set();
+    for (const orderItem of eligibleItems) {
+      const recipes = orderItem.menuItem?.recipeItems || [];
+      if (recipes.length > 0) {
+        for (const recipe of recipes) {
+          if (recipe.inventoryItem?.id) targetInvItemIds.add(recipe.inventoryItem.id);
+        }
+      } else {
+        const targetName = orderItem.nameSnapshot || orderItem.menuItem?.name;
+        if (targetName) {
+          const match = await db.inventoryItem.findFirst({
+            where: {
+              name: { equals: targetName, mode: 'insensitive' },
+              ...(order.branchId ? { branchId: order.branchId } : {}),
+            },
+            select: { id: true },
+          });
+          if (match) targetInvItemIds.add(match.id);
+        }
+      }
+    }
+
+    const sortedInvIds = Array.from(targetInvItemIds).sort((a, b) => a - b);
+    if (sortedInvIds.length > 0) {
+      await db.$queryRaw`
+        SELECT id FROM "InventoryItem"
+        WHERE id IN (${Prisma.join(sortedInvIds)})
+        ORDER BY id ASC
+        FOR UPDATE;
+      `;
+    }
+
+    const sortedMenuIds = [...new Set(eligibleItems.map((oi) => oi.menuItemId).filter(Boolean))].sort((a, b) => a - b);
+    if (sortedMenuIds.length > 0) {
+      await db.$queryRaw`
+        SELECT id FROM "MenuItem"
+        WHERE id IN (${Prisma.join(sortedMenuIds)})
+        ORDER BY id ASC
+        FOR UPDATE;
+      `;
+    }
+
+    const itemsToEmit = [];
+    const deductedOrderItemIds = [];
+
+    for (const orderItem of eligibleItems) {
+      const freshMenu = await db.menuItem.findUnique({
+        where: { id: orderItem.menuItemId },
+        include: { recipeItems: { include: { inventoryItem: true } } },
+      });
+      const itemQty = orderItem.quantity;
+      if (!freshMenu) continue;
+
+      const currentPreparedStock = Math.max(0, freshMenu.stock ?? 0);
+      const preparedDeduct = Math.min(currentPreparedStock, itemQty);
+      const cookToOrderDeduct = itemQty - preparedDeduct;
+
+      if (preparedDeduct > 0) {
+        await db.menuItem.update({
+          where: { id: freshMenu.id },
+          data: { stock: { decrement: preparedDeduct } },
+        });
+      }
+
+      if (cookToOrderDeduct > 0) {
+        const recipes = freshMenu.recipeItems || [];
+        if (recipes.length > 0) {
+          for (const recipe of recipes) {
+            const invItem = recipe.inventoryItem;
+            if (!invItem) continue;
+
+            const rawNeededQty = recipe.quantity * cookToOrderDeduct;
+            let convertedQty;
+            try {
+              convertedQty = convertUnit(rawNeededQty, recipe.unit, invItem.unit, invItem.packageConversions);
+            } catch {
+              convertedQty = rawNeededQty;
+            }
+
+            const currentInv = await db.inventoryItem.findUnique({
+              where: { id: invItem.id },
+              select: { stockLevel: true, costPrice: true, name: true },
+            });
+            const qtyBefore = currentInv?.stockLevel ?? invItem.stockLevel;
+
+            const updatedInv = await db.inventoryItem.update({
+              where: { id: invItem.id },
+              data: { stockLevel: { decrement: convertedQty } },
+            });
+            const qtyAfter = updatedInv.stockLevel;
+
+            const logMeta = {
+              reason: `Order #${order.orderNumber} add-on confirmed (${orderItem.nameSnapshot} x${itemQty})`,
+              orderId: order.id,
+              orderItemId: orderItem.id,
+              userId: userId || order.userId || null,
+            };
+
+            const hasBatches = await db.inventoryReceivingItem.count({
+              where: { inventoryItemId: invItem.id, remainingQuantity: { gt: 0 } },
+            });
+
+            if (hasBatches > 0) {
+              await _fifoBatchDeduct(db, { ...invItem, stockLevel: qtyBefore }, convertedQty, logMeta);
+            } else {
+              await db.inventoryLog.create({
+                data: {
+                  inventoryItemId: invItem.id,
+                  quantityBefore: qtyBefore,
+                  quantityAfter: qtyAfter,
+                  changeQty: -convertedQty,
+                  cost: (invItem.costPrice || 0) * convertedQty,
+                  unitCost: invItem.costPrice || 0,
+                  type: 'USAGE',
+                  reason: logMeta.reason,
+                  orderId: order.id,
+                  orderItemId: orderItem.id,
+                  userId: userId || order.userId || null,
+                },
+              });
+            }
+
+            itemsToEmit.push(updatedInv);
+          }
+        } else {
+          const targetName = orderItem.nameSnapshot || freshMenu.name;
+          const matchingInvItem = targetName ? await db.inventoryItem.findFirst({
+            where: {
+              name: { equals: targetName, mode: 'insensitive' },
+              ...(order.branchId ? { branchId: order.branchId } : {}),
+            },
+          }) : null;
+
+          if (matchingInvItem) {
+            const currentInv = await db.inventoryItem.findUnique({
+              where: { id: matchingInvItem.id },
+              select: { stockLevel: true, costPrice: true },
+            });
+            const qtyBefore = currentInv?.stockLevel ?? matchingInvItem.stockLevel;
+
+            const updatedInv = await db.inventoryItem.update({
+              where: { id: matchingInvItem.id },
+              data: { stockLevel: { decrement: cookToOrderDeduct } },
+            });
+            const qtyAfter = updatedInv.stockLevel;
+
+            const logMeta = {
+              reason: `Order #${order.orderNumber} add-on confirmed (${orderItem.nameSnapshot} x${itemQty})`,
+              orderId: order.id,
+              orderItemId: orderItem.id,
+              userId: userId || order.userId || null,
+            };
+
+            const hasBatches = await db.inventoryReceivingItem.count({
+              where: { inventoryItemId: matchingInvItem.id, remainingQuantity: { gt: 0 } },
+            });
+
+            if (hasBatches > 0) {
+              await _fifoBatchDeduct(db, { ...matchingInvItem, stockLevel: qtyBefore }, cookToOrderDeduct, logMeta);
+            } else {
+              await db.inventoryLog.create({
+                data: {
+                  inventoryItemId: matchingInvItem.id,
+                  quantityBefore: qtyBefore,
+                  quantityAfter: qtyAfter,
+                  changeQty: -cookToOrderDeduct,
+                  cost: (matchingInvItem.costPrice || 0) * cookToOrderDeduct,
+                  unitCost: matchingInvItem.costPrice || 0,
+                  type: 'USAGE',
+                  reason: logMeta.reason,
+                  orderId: order.id,
+                  orderItemId: orderItem.id,
+                  userId: userId || order.userId || null,
+                },
+              });
+            }
+
+            itemsToEmit.push(updatedInv);
+          }
+        }
+      }
+
+      await db.orderItem.update({
+        where: { id: orderItem.id },
+        data: { inventoryDeductedAt: new Date() },
+      });
+      deductedOrderItemIds.push(orderItem.id);
+    }
+
+    return {
+      success: true,
+      message: `Inventory deducted for ${deductedOrderItemIds.length} added item(s) on Order #${order.orderNumber}`,
+      itemsToEmit,
+      deductedOrderItemIds,
+    };
+  };
+
+  const result = tx
+    ? await runDeduction(tx)
+    : await defaultPrisma.$transaction(async (innerTx) => runDeduction(innerTx));
+
+  if (result.itemsToEmit && result.itemsToEmit.length > 0 && !tx) {
+    setImmediate(() => {
+      for (const item of result.itemsToEmit) {
+        emitToAdmin('inventory:update', item);
+        emitToVendor('inventory:update', item);
+      }
+    });
+  }
+
+  return result;
+};
+
+/**
+ * Restores inventory ONLY for a single cancelled OrderItem (when ingredients have not been consumed).
+ * Strictly idempotent at the orderItemId level (checks inventoryRestoredAt & RESTORATION logs).
+ */
+const restoreInventoryForOrderItem = async (orderId, orderItemId, userId = null, reason = 'Item cancelled', tx = null) => {
+  const runRestore = async (db) => {
+    const itemId = parseInt(orderItemId, 10);
+    const order = await db.order.findUnique({
+      where: { id: parseInt(orderId, 10) },
+      select: { id: true, orderNumber: true },
+    });
+    if (!order) {
+      throw new Error(`Order #${orderId} not found for item inventory restoration.`);
+    }
+
+    const orderItem = await db.orderItem.findFirst({
+      where: { id: itemId, orderId: order.id },
+      include: { menuItem: { include: { recipeItems: true } } },
+    });
+    if (!orderItem) {
+      return { success: true, message: 'Order item not found.', itemsToEmit: [], restored: false };
+    }
+
+    if (orderItem.inventoryRestoredAt) {
+      return { success: true, message: 'Item inventory already restored.', itemsToEmit: [], restored: false };
+    }
+
+    if (!orderItem.inventoryDeductedAt) {
+      return { success: true, message: 'Item inventory was never deducted.', itemsToEmit: [], restored: false };
+    }
+
+    const usageLogs = await db.inventoryLog.findMany({
+      where: { orderId: order.id, orderItemId: itemId, type: 'USAGE' },
+    });
+
+    const existingRestorations = await db.inventoryLog.findMany({
+      where: { orderId: order.id, orderItemId: itemId, type: 'RESTORATION' },
+    });
+
+    // Restore prepared MenuItem portions if any
+    if (orderItem.menuItem) {
+      let cookedPortions = 0;
+      if (usageLogs.length > 0 && orderItem.menuItem.recipeItems?.length > 0) {
+        const firstRecipe = orderItem.menuItem.recipeItems[0];
+        const matchedLog = usageLogs.find((l) => l.inventoryItemId === firstRecipe.inventoryItemId);
+        if (matchedLog && firstRecipe.quantity > 0) {
+          const rawUsed = Math.abs(matchedLog.changeQty);
+          cookedPortions = Math.min(orderItem.quantity, Math.round(rawUsed / firstRecipe.quantity));
+        }
+      } else if (usageLogs.length > 0) {
+        cookedPortions = Math.min(orderItem.quantity, Math.round(Math.abs(usageLogs[0].changeQty)));
+      }
+      const preparedToRestore = Math.max(0, orderItem.quantity - cookedPortions);
+      if (preparedToRestore > 0) {
+        await db.menuItem.update({
+          where: { id: orderItem.menuItemId },
+          data: { stock: { increment: preparedToRestore } },
+        });
+      }
+    }
+
+    const targetInvItemIds = [...new Set(usageLogs.map((l) => l.inventoryItemId).filter(Boolean))].sort((a, b) => a - b);
+    if (targetInvItemIds.length > 0) {
+      await db.$queryRaw`
+        SELECT id FROM "InventoryItem"
+        WHERE id IN (${Prisma.join(targetInvItemIds)})
+        ORDER BY id ASC
+        FOR UPDATE;
+      `;
+    }
+
+    const itemsToEmit = [];
+
+    for (const usageLog of usageLogs) {
+      const alreadyRestored = existingRestorations.some(
+        (r) => r.inventoryItemId === usageLog.inventoryItemId && r.receivingItemId === usageLog.receivingItemId
+      );
+      if (alreadyRestored) continue;
+
+      const invItem = await db.inventoryItem.findUnique({ where: { id: usageLog.inventoryItemId } });
+      if (!invItem) continue;
+
+      const restoreQty = Math.abs(usageLog.changeQty);
+      const qtyBefore = invItem.stockLevel;
+      const updatedInv = await db.inventoryItem.update({
+        where: { id: invItem.id },
+        data: { stockLevel: { increment: restoreQty } },
+      });
+
+      if (usageLog.receivingItemId) {
+        const batch = await db.inventoryReceivingItem.findUnique({ where: { id: usageLog.receivingItemId } });
+        if (batch) {
+          const cappedRemaining = Math.min((batch.remainingQuantity ?? 0) + restoreQty, batch.quantity);
+          await db.inventoryReceivingItem.update({
+            where: { id: batch.id },
+            data: { remainingQuantity: cappedRemaining },
+          });
+        }
+      }
+
+      await db.inventoryLog.create({
+        data: {
+          inventoryItemId: invItem.id,
+          quantityBefore: qtyBefore,
+          quantityAfter: updatedInv.stockLevel,
+          changeQty: restoreQty,
+          cost: (usageLog.unitCost || invItem.costPrice || 0) * restoreQty,
+          unitCost: usageLog.unitCost || invItem.costPrice || 0,
+          batchNumber: usageLog.batchNumber || null,
+          receivingItemId: usageLog.receivingItemId || null,
+          type: 'RESTORATION',
+          reason: `${reason} - Order #${order.orderNumber} (${orderItem.nameSnapshot} x${orderItem.quantity})`,
+          orderId: order.id,
+          orderItemId: itemId,
+          userId: userId || null,
+        },
+      });
+
+      itemsToEmit.push(updatedInv);
+    }
+
+    await db.orderItem.update({
+      where: { id: itemId },
+      data: { inventoryRestoredAt: new Date() },
+    });
+
+    return {
+      success: true,
+      message: `Inventory restored for item "${orderItem.nameSnapshot}" on Order #${order.orderNumber}`,
+      itemsToEmit,
+      restored: true,
+    };
+  };
+
+  const result = tx
+    ? await runRestore(tx)
+    : await defaultPrisma.$transaction(async (innerTx) => runRestore(innerTx));
+
+  if (result.itemsToEmit && result.itemsToEmit.length > 0 && !tx) {
+    setImmediate(() => {
+      for (const item of result.itemsToEmit) {
+        emitToAdmin('inventory:update', item);
+        emitToVendor('inventory:update', item);
+      }
+    });
+  }
+
+  return result;
+};
+
 module.exports = {
   deductInventoryForConfirmedOrder,
   deductInventoryForOrder: deductInventoryForConfirmedOrder,
-  restoreInventoryForOrder
+  deductInventoryForOrderItems,
+  restoreInventoryForOrder,
+  restoreInventoryForOrderItem,
 };

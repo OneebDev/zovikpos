@@ -18,6 +18,7 @@ import {
   Volume2,
   VolumeX,
   FileText,
+  Printer,
 } from 'lucide-react';
 import DemoStatusBadge from './DemoStatusBadge';
 import AppBackground from './common/AppBackground';
@@ -206,6 +207,13 @@ const VendorDashboard = ({ user }) => {
       const handleInventoryUpdate = () => {
         fetchMenu();
       };
+      const handleModificationEvent = (payload) => {
+        playOrderChimeRef.current();
+        if (payload?.orderNumber) {
+          showToast(`Order edit update on ${payload.orderNumber}`);
+        }
+        scheduleResync();
+      };
       const handleConnect = () => {
         scheduleResync();
         clearInterval(pollTimer);
@@ -221,6 +229,11 @@ const VendorDashboard = ({ user }) => {
       socket.on('paymentSettings:update', handlePaymentSettings);
       socket.on('menu:update', handleMenuUpdate);
       socket.on('inventory:update', handleInventoryUpdate);
+      socket.on('order:modification', handleModificationEvent);
+      socket.on('order:items_added', handleModificationEvent);
+      socket.on('order:cancellation_request', scheduleResync);
+      socket.on('order:cancellation_decision', scheduleResync);
+      socket.on('analytics:update', scheduleResync);
       socket.on('connect', handleConnect);
       socket.on('disconnect', handleDisconnect);
       if (!socket.connected) handleDisconnect();
@@ -237,6 +250,11 @@ const VendorDashboard = ({ user }) => {
         socket.off('paymentSettings:update', handlePaymentSettings);
         socket.off('menu:update', handleMenuUpdate);
         socket.off('inventory:update', handleInventoryUpdate);
+        socket.off('order:modification', handleModificationEvent);
+        socket.off('order:items_added', handleModificationEvent);
+        socket.off('order:cancellation_request', scheduleResync);
+        socket.off('order:cancellation_decision', scheduleResync);
+        socket.off('analytics:update', scheduleResync);
         socket.off('connect', handleConnect);
         socket.off('disconnect', handleDisconnect);
       };
@@ -562,8 +580,75 @@ const VendorDashboard = ({ user }) => {
     }
   };
 
+  const handleVerifyModification = async (orderId, modificationId, approve) => {
+    const key = `mod-${modificationId}`;
+    if (pendingVerifyingIds.has(key)) return;
+    setPendingVerifyingIds((prev) => new Set(prev).add(key));
+    setError('');
+    try {
+      const idempotencyKey = globalThis.crypto?.randomUUID?.() || `verify-mod-${modificationId}-${Date.now()}`;
+      const res = await api.put(
+        `/orders/${orderId}/modifications/${modificationId}/verify`,
+        {
+          approve,
+          reason: approve
+            ? 'Additional cash payment verified by cashier.'
+            : 'Additional payment rejected by cashier.',
+        },
+        { headers: { 'Idempotency-Key': idempotencyKey } }
+      );
+      if (res.data?.order) {
+        acceptServerOrder(res.data.order);
+        if (selectedOrder && selectedOrder.id === orderId) {
+          setSelectedOrder(res.data.order);
+        }
+      }
+      showToast(
+        approve
+          ? 'Additional payment verified and new items released to kitchen!'
+          : 'Additional payment rejected. Original order unchanged.',
+        approve ? 'success' : 'error'
+      );
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to process additional payment.');
+    } finally {
+      setPendingVerifyingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
+
   // Sub-tab inside Payment Verification: 'all' | 'cod' | 'online'
   const [verificationSubTab, setVerificationSubTab] = useState('all');
+
+  // Pending additional payments from After Order Edit
+  const pendingAddOnModifications = useMemo(() => {
+    const list = [];
+    for (const o of orders) {
+      if (['CANCELLED', 'COMPLETED', 'REFUNDED'].includes(o.status)) continue;
+      for (const m of (o.modifications || [])) {
+        if (m.status === 'PENDING_PAYMENT') {
+          list.push({ order: o, modification: m });
+        }
+      }
+    }
+    return list;
+  }, [orders]);
+
+  // Auto-verified online additional payments for cashier visibility
+  const verifiedOnlineAddOns = useMemo(() => {
+    const list = [];
+    for (const o of orders) {
+      for (const m of (o.modifications || [])) {
+        if (m.status === 'COMPLETED' && m.paymentMethod && m.paymentMethod !== 'COD') {
+          list.push({ order: o, modification: m });
+        }
+      }
+    }
+    return list.slice(0, 6);
+  }, [orders]);
 
   // Filter orders for Payment Verification Tab (both COD & Online)
   const verificationOrders = useMemo(() => orders.filter(
@@ -595,11 +680,11 @@ const VendorDashboard = ({ user }) => {
     return {
       todaySales,
       activeCount: activeOrders.length,
-      verificationCount: verificationOrders.length,
+      verificationCount: verificationOrders.length + pendingAddOnModifications.filter((x) => x.modification.paymentMethod === 'COD').length,
       lowStockCount,
       outOfStockCount,
     };
-  }, [orders, menu, activeOrders, verificationOrders]);
+  }, [orders, menu, activeOrders, verificationOrders, pendingAddOnModifications]);
 
   return (
     <div className="responsive-shell staff-theme-root staff-cashier-root min-h-screen text-[var(--text-main)] p-4 sm:p-6 relative selection:bg-[var(--sb-primary)]/30 font-sans">
@@ -858,6 +943,155 @@ const VendorDashboard = ({ user }) => {
               </button>
             </div>
 
+            {/* Pending Additional Payments (After Order Edit) */}
+            {pendingAddOnModifications.length > 0 && (
+              <div className="p-4 bg-[var(--card-bg)] border border-[#E85D2A]/40 rounded-2xl space-y-3 shadow-md">
+                <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2">
+                  <h4 className="font-extrabold text-[var(--text-main)] text-xs uppercase tracking-wider font-mono">
+                    Additional Payments Pending ({pendingAddOnModifications.length})
+                  </h4>
+                  <span className="text-[10px] text-amber-400 font-bold">Original items already paid / untouched</span>
+                </div>
+                <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {pendingAddOnModifications.map(({ order, modification }) => {
+                    const isCash = modification.paymentMethod === 'COD';
+                    const busy = pendingVerifyingIds.has(`mod-${modification.id}`);
+                    return (
+                      <div key={modification.id} className="p-3.5 bg-[var(--bg-color)] border border-amber-500/30 rounded-xl space-y-2.5 text-xs">
+                        <div className="flex justify-between items-start gap-2">
+                          <div>
+                            <strong className="font-mono text-[var(--text-main)] block">{order.orderNumber}</strong>
+                            <span className="text-[10px] text-[var(--text-muted)]">{resolveTableLabel(order)} • Add-on #{modification.id}</span>
+                          </div>
+                          <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 text-[9px] font-black uppercase">
+                            {isCash ? 'Cash Due' : `${modification.paymentMethod} Pending`}
+                          </span>
+                        </div>
+                        <div className="text-[11px] space-y-0.5 text-[var(--text-muted)] border-y border-[var(--border-color)] py-1.5">
+                          {(modification.items || []).map((it) => (
+                            <div key={it.id} className="flex justify-between">
+                              <span>{it.quantity} × {it.nameSnapshot}</span>
+                              <span className="font-mono">Rs. {Number(it.subtotal || 0).toFixed(0)}</span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex justify-between text-[11px] font-mono">
+                          <span className="text-[var(--text-muted)]">Original: Rs. {Number(order.originalTotal || order.total || 0).toFixed(0)}</span>
+                          <strong className="text-emerald-400">+Rs. {Number(modification.amountDelta || 0).toFixed(2)}</strong>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleVerifyModification(order.id, modification.id, false)}
+                            className="flex-1 py-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 text-rose-400 text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                          >
+                            Reject
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || !isCash}
+                            onClick={() => handleVerifyModification(order.id, modification.id, true)}
+                            className="flex-1 py-2 rounded-lg bg-[var(--sb-primary)] hover:bg-[var(--sb-primary-hover)] text-white text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                            title={!isCash ? 'Online payments auto-verify via PayFast' : 'Confirm cash received and send to kitchen'}
+                          >
+                            {busy ? '…' : (isCash ? 'Verify & Release' : 'Awaiting Gateway')}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Auto-Verified Online Add-on Payments */}
+            {verifiedOnlineAddOns.length > 0 && (
+              <div className="p-3.5 bg-[var(--card-bg)] border border-emerald-500/25 rounded-2xl space-y-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-emerald-400 block">
+                  Auto-Verified Online Add-on Payments
+                </span>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
+                  {verifiedOnlineAddOns.map(({ order, modification }) => (
+                    <div key={modification.id} className="p-2.5 rounded-xl bg-[var(--bg-color)] border border-emerald-500/20 flex justify-between items-center font-mono">
+                      <div>
+                        <strong className="text-[var(--text-main)] block">{order.orderNumber}</strong>
+                        <span className="text-[10px] text-[var(--text-muted)]">{modification.paymentMethod} • {modification.paymentTxId || 'Verified'}</span>
+                      </div>
+                      <strong className="text-emerald-400">+Rs. {Number(modification.amountDelta || 0).toFixed(0)}</strong>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Cashier Pending Cancellation Requests */}
+            {(() => {
+              const pendingCancellations = orders.flatMap((ord) =>
+                (ord.cancellationRequests || [])
+                  .filter((req) => req.status === 'PENDING')
+                  .map((req) => ({ ...req, order: ord }))
+              );
+              if (pendingCancellations.length === 0) return null;
+              return (
+                <div className="p-4 bg-[var(--card-bg)] border border-rose-500/40 rounded-2xl space-y-3 shadow-md mb-4">
+                  <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2">
+                    <div className="flex items-center gap-2">
+                      <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-ping" />
+                      <h4 className="font-extrabold text-rose-400 text-xs uppercase tracking-wider font-mono">
+                        Cancellation Requests ({pendingCancellations.length})
+                      </h4>
+                    </div>
+                    <span className="text-[10px] text-[var(--text-muted)] font-mono">Approve or Reject Item Removal</span>
+                  </div>
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {pendingCancellations.map((req) => (
+                      <div key={req.id} className="p-3 bg-[var(--bg-color)] rounded-xl border border-rose-500/20 space-y-2 text-xs">
+                        <div className="flex justify-between items-center">
+                          <strong className="text-[var(--text-main)] font-mono">{req.order.orderNumber || `#${req.order.id}`}</strong>
+                          <span className="text-[10px] text-amber-400 font-bold">{resolveTableLabel(req.order)}</span>
+                        </div>
+                        <div className="text-[11px] text-[var(--text-main)] font-semibold">
+                          {req.orderItem?.quantity || 1} &times; {req.orderItem?.nameSnapshot || 'Item'}
+                        </div>
+                        {req.reason && (
+                          <p className="text-[10px] text-[var(--text-muted)] italic">Reason: {req.reason}</p>
+                        )}
+                        <div className="flex gap-2 pt-1">
+                          <button
+                            onClick={async () => {
+                              try {
+                                await api.put(`/orders/${req.order.id}/cancellation-requests/${req.id}/decision`, { approve: false });
+                                fetchOrders();
+                              } catch (e) {
+                                console.error('Reject cancellation failed:', e);
+                              }
+                            }}
+                            className="flex-1 py-1.5 bg-stone-500/10 hover:bg-stone-500/20 text-[var(--text-main)] rounded-lg text-[11px] font-bold cursor-pointer"
+                          >
+                            Reject
+                          </button>
+                          <button
+                            onClick={async () => {
+                              try {
+                                await api.put(`/orders/${req.order.id}/cancellation-requests/${req.id}/decision`, { approve: true });
+                                fetchOrders();
+                              } catch (e) {
+                                console.error('Approve cancellation failed:', e);
+                              }
+                            }}
+                            className="flex-1 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                          >
+                            Approve Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Cashier Multi-Round Table Billing Overview (Rule 6) */}
             {(() => {
               const tableMap = {};
@@ -878,11 +1112,12 @@ const VendorDashboard = ({ user }) => {
                 tableMap[key].rounds.push(ord);
                 const amt = Number(ord.total || 0);
                 tableMap[key].totalAmount += amt;
-                if (ord.paymentStatus !== 'PAID') {
+                const isRoundPaid = ord.paymentStatus === 'PAID' || ord.paymentStatus === 'VERIFIED' || ['PAID', 'PREPARING', 'READY', 'COMPLETED'].includes(ord.status);
+                if (!isRoundPaid) {
                   tableMap[key].dueAmount += amt;
                 }
               }
-              const multiRoundTables = Object.values(tableMap).filter((t) => t.rounds.length > 1);
+              const multiRoundTables = Object.values(tableMap).filter((t) => t.rounds.length > 0);
               if (multiRoundTables.length === 0) return null;
               return (
                 <div className="p-4 bg-[var(--card-bg)] border border-amber-500/30 rounded-2xl space-y-3 shadow-md mb-4">
@@ -903,14 +1138,17 @@ const VendorDashboard = ({ user }) => {
                           <span className="text-[10px] text-[var(--text-muted)]">{tbl.customerName}</span>
                         </div>
                         <div className="space-y-0.5 text-[10px] font-mono text-[var(--text-muted)]">
-                          {tbl.rounds.map((r) => (
-                            <div key={r.id} className="flex justify-between">
-                              <span>Round {r.roundNumber || 1} ({r.orderNumber || `#${r.id}`})</span>
-                              <span className={r.paymentStatus === 'PAID' ? 'text-emerald-400' : 'text-amber-400 font-bold'}>
-                                Rs. {Number(r.total || 0).toFixed(0)} {r.paymentStatus === 'PAID' ? '✓' : '(Due)'}
-                              </span>
-                            </div>
-                          ))}
+                          {tbl.rounds.map((r) => {
+                            const isRoundPaid = r.paymentStatus === 'PAID' || r.paymentStatus === 'VERIFIED' || ['PAID', 'PREPARING', 'READY', 'COMPLETED'].includes(r.status);
+                            return (
+                              <div key={r.id} className="flex justify-between">
+                                <span>Round {r.roundNumber || 1} ({r.orderNumber || `#${r.id}`})</span>
+                                <span className={isRoundPaid ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                                  Rs. {Number(r.total || 0).toFixed(0)} {isRoundPaid ? '✓' : '(Due)'}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                         <div className="border-t border-[var(--border-color)] pt-1 flex justify-between font-extrabold font-mono text-xs">
                           <span className="text-[var(--text-main)]">Table Total:</span>
@@ -947,18 +1185,38 @@ const VendorDashboard = ({ user }) => {
                   </p>
                 </div>
               ) : (
-                displayedVerificationOrders.map((order) => (
+                displayedVerificationOrders.reduce((groups, ord) => {
+                  const tableKey = ord.sessionId || (ord.tableId ? `table_${ord.tableId}` : `order_${ord.id}`);
+                  const userKey = ord.userId || ord.user?.id || 'guest';
+                  const methodKey = String(ord.paymentMethod || 'COD').toUpperCase();
+                  const groupKey = `${tableKey}_${userKey}_${methodKey}`;
+                  const existing = groups.find((g) => g.groupKey === groupKey);
+                  if (existing) {
+                    existing.orders.push(ord);
+                    existing.totalAmount += Number(ord.total || 0);
+                  } else {
+                    groups.push({ groupKey, orders: [ord], totalAmount: Number(ord.total || 0) });
+                  }
+                  return groups;
+                }, []).map((group) => {
+                  const order = group.orders[0];
+                  const isMulti = group.orders.length > 1;
+                  return (
                 <div
-                  key={order.id}
+                  key={group.groupKey}
                   className="bg-[var(--card-bg)] border border-[var(--border-color)] hover:border-[var(--sb-primary)]/40 rounded-2xl p-5 flex flex-col justify-between space-y-4 shadow-lg hover:shadow-2xl transition-all duration-200 hover:-translate-y-0.5"
                 >
                   <div className="space-y-3.5">
                     <div className="flex justify-between items-center border-b border-[var(--border-color)] pb-3">
                       <div>
-                        <span className="text-[10px] text-[var(--text-muted)] font-mono tracking-wider">ORDER NUMBER</span>
-                        <div className="flex items-center gap-2">
-                          <h4 className="font-extrabold text-[var(--text-main)] text-base font-mono">{order.orderNumber || `#000${order.id}`}</h4>
-                          {order.isAddOn && (
+                        <span className="text-[10px] text-[var(--text-muted)] font-mono tracking-wider">
+                          {isMulti ? `COMBINED (${group.orders.length} ROUNDS)` : 'ORDER NUMBER'}
+                        </span>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="font-extrabold text-[var(--text-main)] text-base font-mono">
+                            {isMulti ? resolveTableLabel(order) : (order.orderNumber || `#000${order.id}`)}
+                          </h4>
+                          {!isMulti && order.isAddOn && (
                             <span className="px-1.5 py-0.5 bg-amber-500/20 text-amber-400 rounded text-[9px] font-black uppercase tracking-wider">
                               Add-on R{order.roundNumber || 2}
                             </span>
@@ -975,6 +1233,17 @@ const VendorDashboard = ({ user }) => {
                         {paymentMethodLabel(order.paymentMethod)}
                       </span>
                     </div>
+
+                    {isMulti && (
+                      <div className="p-2.5 bg-[var(--bg-color)] rounded-xl border border-amber-500/20 space-y-1 text-[11px] font-mono">
+                        {group.orders.map((r) => (
+                          <div key={r.id} className="flex justify-between items-center">
+                            <span className="text-[var(--text-muted)]">{r.orderNumber || `#${r.id}`} (R{r.roundNumber || 1})</span>
+                            <span className="text-amber-400 font-bold">Rs. {Number(r.total || 0).toFixed(2)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
                     <div className="p-3.5 bg-[var(--bg-color)] rounded-xl border border-[var(--border-color)] space-y-2 text-xs">
                       <div className="flex justify-between items-center">
@@ -995,6 +1264,23 @@ const VendorDashboard = ({ user }) => {
                         <span className="text-[var(--text-muted)]">Payment Status:</span>
                         <strong className="text-amber-400 font-bold uppercase text-[11px]">{order.paymentStatus}</strong>
                       </div>
+                      {!isMulti && order.orderItems && order.orderItems.length > 0 && (
+                        <div className="pt-2 mt-1 border-t border-[var(--border-color)] space-y-1">
+                          {order.orderItems.map((it) => {
+                            const isCancelled = String(it.prepStatus || '').toUpperCase() === 'CANCELLED';
+                            return (
+                              <div key={it.id} className={`flex justify-between items-center text-[11px] ${isCancelled ? 'opacity-50 line-through' : ''}`}>
+                                <span className="text-[var(--text-main)] font-semibold truncate pr-2">
+                                  {it.quantity} &times; {it.nameSnapshot || it.menuItem?.name || 'Item'} {isCancelled ? '(CANCELLED)' : ''}
+                                </span>
+                                <span className="text-[var(--text-muted)] font-mono shrink-0">
+                                  Rs. {Number((it.priceSnapshot ?? it.price ?? 0) * it.quantity).toFixed(0)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
 
                     <div className="text-sm font-extrabold flex justify-between items-center pt-1">
@@ -1005,28 +1291,37 @@ const VendorDashboard = ({ user }) => {
                         <FileText className="w-3.5 h-3.5" />
                         <span>View Details</span>
                       </button>
-                      <span className="text-lg text-emerald-400 font-mono">Rs. {Number(order.total || 0).toFixed(2)}</span>
+                      <span className="text-lg text-emerald-400 font-mono">Rs. {group.totalAmount.toFixed(2)}</span>
                     </div>
                   </div>
 
                   <div className="flex space-x-3 pt-2">
                     <button
-                      onClick={() => handleRejectPayment(order.id)}
+                      onClick={async () => {
+                        for (const o of group.orders) {
+                          await handleRejectPayment(o.id);
+                        }
+                      }}
                       className="flex-1 py-2.5 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 text-rose-400 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center space-x-1"
                     >
                       <X className="w-3.5 h-3.5" />
-                      <span>Reject</span>
+                      <span>{isMulti ? 'Reject All' : 'Reject'}</span>
                     </button>
                     <button
-                      onClick={() => handleVerifyPayment(order.id)}
+                      onClick={async () => {
+                        for (const o of group.orders) {
+                          await handleVerifyPayment(o.id);
+                        }
+                      }}
                       className="flex-1 py-2.5 bg-[var(--sb-primary)] hover:bg-[var(--sb-primary-hover)] text-white rounded-xl text-xs font-bold shadow-md transition-all cursor-pointer flex items-center justify-center space-x-1"
                     >
                       <Check className="w-3.5 h-3.5" />
-                      <span>Verify &amp; Approve</span>
+                      <span>{isMulti ? 'Verify & Approve All' : 'Verify & Approve'}</span>
                     </button>
                   </div>
                 </div>
-              ))
+                  );
+                })
             )}
             </div>
           </div>
@@ -1090,16 +1385,62 @@ const VendorDashboard = ({ user }) => {
                           {order.orderItems?.reduce((acc, it) => acc + it.quantity, 0) || 0} items
                         </strong>
                       </div>
+                      {order.orderItems && order.orderItems.length > 0 && (
+                        <div className="pt-2 mt-1 border-t border-[var(--border-color)] space-y-1">
+                          {order.orderItems.map((it) => {
+                            const isCancelled = String(it.prepStatus || '').toUpperCase() === 'CANCELLED';
+                            return (
+                              <div key={it.id} className={`flex justify-between items-center text-[11px] ${isCancelled ? 'opacity-50 line-through' : ''}`}>
+                                <span className="text-[var(--text-main)] font-semibold truncate pr-2">
+                                  {it.quantity} &times; {it.nameSnapshot || it.menuItem?.name || 'Item'} {isCancelled ? '(CANCELLED)' : ''}
+                                </span>
+                                <span className="text-[var(--text-muted)] font-mono shrink-0">
+                                  Rs. {Number((it.priceSnapshot ?? it.price ?? 0) * it.quantity).toFixed(0)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex justify-between items-center text-xs">
-                      <button
-                        onClick={() => setSelectedOrder(order)}
-                        className="text-xs text-orange-400 hover:text-orange-300 font-bold flex items-center space-x-1 cursor-pointer"
-                      >
-                        <FileText className="w-3.5 h-3.5" />
-                        <span>View Details</span>
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          onClick={() => setSelectedOrder(order)}
+                          className="text-xs text-orange-400 hover:text-orange-300 font-bold flex items-center space-x-1 cursor-pointer"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                          <span>View Details</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            const sessionOrders = order.sessionId
+                              ? orders.filter((o) => o.sessionId === order.sessionId && !['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.status))
+                              : [order];
+                            const rounds = sessionOrders.length > 0 ? sessionOrders : [order];
+                            const totalAmt = rounds.reduce((s, r) => s + Number(r.total || 0), 0);
+                            const rowsHtml = rounds.map((r, idx) => {
+                              const hdr = rounds.length > 1 ? `<tr><td colspan="2" style="padding:6px 0;font-weight:bold;border-top:1px dashed #ccc">Round ${idx + 1}: ${r.orderNumber || `#${r.id}`}</td></tr>` : '';
+                              const items = (r.orderItems || []).map((it) => {
+                                const isCancelled = String(it.prepStatus || '').toUpperCase() === 'CANCELLED';
+                                const st = isCancelled ? 'text-decoration:line-through;opacity:0.5;' : '';
+                                return `<tr style="${st}"><td>${it.quantity} x ${it.nameSnapshot || it.menuItem?.name || 'Item'}${isCancelled ? ' (CANCELLED)' : ''}</td><td style="text-align:right">Rs ${Number((it.priceSnapshot ?? it.price ?? 0) * it.quantity).toFixed(0)}</td></tr>`;
+                              }).join('');
+                              return hdr + items;
+                            }).join('');
+                            const win = window.open('', '_blank', 'width=420,height=640');
+                            if (win) {
+                              win.document.write(`<html><head><title>Receipt ${order.orderNumber || order.id}</title><style>body{font-family:monospace;padding:20px;color:#111}h2,p{margin:4px 0;text-align:center}table{width:100%;border-collapse:collapse;margin:12px 0;font-size:13px}td{padding:4px 0}.tot{border-top:2px solid #111;padding-top:8px;font-size:16px;font-weight:bold;display:flex;justify-content:space-between}</style></head><body><h2>ZovikPOS Receipt</h2><p>${resolveTableLabel(order)} &bull; ${order.user?.name || 'Guest'}</p><p>${new Date(order.createdAt).toLocaleString()}</p><table>${rowsHtml}</table><div class="tot"><span>TOTAL</span><span>Rs ${totalAmt.toFixed(2)}</span></div><script>window.print();</script></body></html>`);
+                              win.document.close();
+                            }
+                          }}
+                          className="text-xs text-emerald-400 hover:text-emerald-300 font-bold flex items-center space-x-1 cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>Print Receipt</span>
+                        </button>
+                      </div>
                       <span className="text-base font-extrabold text-emerald-400 font-mono">Rs. {Number(order.total || 0).toFixed(2)}</span>
                     </div>
                   </div>
@@ -1200,10 +1541,53 @@ const VendorDashboard = ({ user }) => {
                 </div>
               </div>
 
-              <div className="pt-2 flex justify-between items-center text-sm font-extrabold border-t border-[var(--border-color)]">
-                <span className="text-[var(--text-muted)]">Total Charged (This Round):</span>
-                <span className="text-lg text-emerald-400 font-mono">Rs. {Number(selectedOrder.total || 0).toFixed(2)}</span>
-              </div>
+                    <div className="space-y-1 text-xs border-t border-[var(--border-color)] pt-2 font-mono">
+                      {(Number(selectedOrder.additionalTotal) > 0 || Number(selectedOrder.refundedTotal) > 0) && (
+                        <>
+                          <div className="flex justify-between text-[var(--text-muted)]">
+                            <span>Original Amount:</span>
+                            <span>Rs. {Number(selectedOrder.originalTotal || 0).toFixed(2)}</span>
+                          </div>
+                          {Number(selectedOrder.additionalTotal) > 0 && (
+                            <div className="flex justify-between text-amber-400">
+                              <span>Additional Confirmed:</span>
+                              <span>+Rs. {Number(selectedOrder.additionalTotal || 0).toFixed(2)}</span>
+                            </div>
+                          )}
+                          {Number(selectedOrder.refundedTotal) > 0 && (
+                            <div className="flex justify-between text-rose-400">
+                              <span>Refunded / Adjusted:</span>
+                              <span>-Rs. {Number(selectedOrder.refundedTotal || 0).toFixed(2)}</span>
+                            </div>
+                          )}
+                        </>
+                      )}
+                      <div className="pt-1 flex justify-between items-center text-sm font-extrabold">
+                        <span className="text-[var(--text-muted)]">Updated Total:</span>
+                        <span className="text-lg text-emerald-400 font-mono">Rs. {Number(selectedOrder.total || 0).toFixed(2)}</span>
+                      </div>
+                    </div>
+
+                    {/* Payment & Modification History */}
+                    {Array.isArray(selectedOrder.payments) && selectedOrder.payments.length > 0 && (
+                      <div className="space-y-1.5 pt-2">
+                        <span className="text-[10px] font-extrabold text-[var(--text-muted)] uppercase tracking-wider block">
+                          Payment &amp; Refund History
+                        </span>
+                        <div className="bg-[var(--bg-color)] p-3 rounded-xl border border-[var(--border-color)] space-y-1.5 text-[11px] font-mono">
+                          {selectedOrder.payments.map((p) => (
+                            <div key={p.id} className="flex justify-between gap-2 border-b border-[var(--border-color)] pb-1 last:border-none last:pb-0">
+                              <span className="text-[var(--text-muted)]">
+                                <strong className="text-[var(--text-main)]">{p.type}</strong> · {p.method} · {p.status}
+                              </span>
+                              <span className={p.type === 'REFUND' ? 'text-rose-400 font-bold' : 'text-emerald-400 font-bold'}>
+                                {p.type === 'REFUND' ? '-' : ''}Rs. {Number(p.amount || 0).toFixed(2)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
               {/* Multi-Round Table Billing Statement (Rule 6) */}
               {(() => {

@@ -1,9 +1,10 @@
 import ThemedSelect from '../../components/common/ThemedSelect';
 import { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import api from '../../services/api';
 import { getSocket } from '../../services/socket';
 import Button from '../../components/ui/Button';
+import OrderEditModal from '../../components/customer/OrderEditModal';
 import { resolveTableLabel } from '../../utils/customerTableLabel';
 import { formatPrice } from '../../utils/formatPrice';
 import './OrderTrackingPage.css';
@@ -16,15 +17,18 @@ import {
   ShoppingBag,
   Sparkles,
   ShieldCheck,
-  MapPin,
   Check,
   Download,
   Bell,
+  Pencil,
+  Clock,
 } from 'lucide-react';
 
 const OrderTrackingPage = () => {
   const { trackingToken } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const tableRounds = location.state?.tableRounds || [];
 
   const [order, setOrder] = useState(null);
   const [sessionOrders, setSessionOrders] = useState([]);
@@ -63,6 +67,14 @@ const OrderTrackingPage = () => {
   const [tableUpdateLoading, setTableUpdateLoading] = useState(false);
   const [tableUpdateSuccess, setTableUpdateSuccess] = useState('');
 
+  // After Order Edit State
+  const [showEditModal, setShowEditModal] = useState(false);
+  const [editNotification, setEditNotification] = useState(null); // { text, type }
+  const showEditToast = (text, type = 'success') => {
+    setEditNotification({ text, type });
+    window.setTimeout(() => setEditNotification(null), 6500);
+  };
+
   // Fetch the order over HTTP first; bound the initial wait so a stalled request cannot leave an endless skeleton.
   useEffect(() => {
     let isMounted = true;
@@ -85,20 +97,27 @@ const OrderTrackingPage = () => {
         const searchParams = new URLSearchParams(window.location.search);
         const isPaymentSuccess = searchParams.get('payment') === 'success';
         const isPaymentCancelled = searchParams.get('payment') === 'cancelled';
+        const modIdParam = searchParams.get('modId');
 
-        // If returned from PayFast with success, auto-verify immediately so local/hosted orders become PAID with zero cashier intervention
-        if (isPaymentSuccess) {
+        // If returned from PayFast with success/cancel (supports both original order & add-on modification)
+        if (isPaymentSuccess || isPaymentCancelled) {
+          const paymentQuery = isPaymentSuccess ? 'success' : 'cancelled';
+          const modQuery = modIdParam ? `&modId=${encodeURIComponent(modIdParam)}` : '';
           try {
-            await api.post(`/payments/payfast/return/${encodeURIComponent(trackingToken)}?payment=success`);
+            const retRes = await api.post(`/payments/payfast/return/${encodeURIComponent(trackingToken)}?payment=${paymentQuery}${modQuery}`);
+            if (modIdParam && isMounted) {
+              showEditToast(
+                retRes.data?.message || (isPaymentSuccess ? 'Additional payment verified!' : 'Additional payment cancelled. Original order unchanged.'),
+                isPaymentSuccess ? 'success' : 'info'
+              );
+            }
           } catch (retErr) {
             console.warn('PayFast return verify notice:', retErr?.response?.data?.message || retErr.message);
-          }
-        } else if (isPaymentCancelled) {
-          // If customer cancelled at PayFast checkout, auto-reject order so it clears from cashier queue
-          try {
-            await api.post(`/payments/payfast/return/${encodeURIComponent(trackingToken)}?payment=cancelled`);
-          } catch (retErr) {
-            console.warn('PayFast cancel notify notice:', retErr?.response?.data?.message || retErr.message);
+          } finally {
+            // Strip one-time payment params so reload doesn't re-trigger
+            if (typeof window !== 'undefined' && window.history?.replaceState) {
+              window.history.replaceState({}, document.title, window.location.pathname);
+            }
           }
         }
 
@@ -181,8 +200,34 @@ const OrderTrackingPage = () => {
       fetchLatestOrder();
     };
 
+    const handleCancellationDecision = (payload) => {
+      if (payload && payload.orderId === orderId) {
+        const reqInfo = payload.cancellationRequest;
+        const itemName = reqInfo?.orderItem?.nameSnapshot || 'Item';
+        if (payload.approved) {
+          showEditToast(
+            `Cancellation approved for "${itemName}".${Number(reqInfo?.refundAmount) > 0 ? ` Refund adjustment: ${formatPrice(reqInfo.refundAmount)} (${reqInfo.refundStatus}).` : ''}`,
+            'success'
+          );
+        } else {
+          showEditToast(
+            `Cancellation rejected for "${itemName}".${reqInfo?.decisionNote ? ` Note: ${reqInfo.decisionNote}` : ''}`,
+            'error'
+          );
+        }
+      }
+    };
+
+    const handleItemsAdded = (payload) => {
+      if (payload && payload.orderId === orderId) {
+        showEditToast('Your newly added items are confirmed and sent to the kitchen!', 'success');
+      }
+    };
+
     updateConnection();
     socket.on('order:update', handleUpdate);
+    socket.on('order:cancellation_decision', handleCancellationDecision);
+    socket.on('order:items_added', handleItemsAdded);
     socket.on('connect', handleConnect);
     socket.on('disconnect', updateConnection);
     if (socket.connected) socket.emit('join:tracking', trackingToken);
@@ -190,6 +235,8 @@ const OrderTrackingPage = () => {
     return () => {
       if (socket.connected) socket.emit('leave:tracking', trackingToken);
       socket.off('order:update', handleUpdate);
+      socket.off('order:cancellation_decision', handleCancellationDecision);
+      socket.off('order:items_added', handleItemsAdded);
       socket.off('connect', handleConnect);
       socket.off('disconnect', updateConnection);
       window.clearInterval(pollTimer);
@@ -253,17 +300,36 @@ const OrderTrackingPage = () => {
 
   const handleDownloadInvoice = () => {
     if (!order) return;
-    const orderNum = order.orderNumber || `#ORD-${order.id}`;
+    const isCombined = tableRounds.length > 1;
+    const roundsToPrint = isCombined ? tableRounds : [order];
+    const orderNum = isCombined
+      ? `${displayTableLabel || 'Table'} (${roundsToPrint.length} Rounds)`
+      : (order.orderNumber || `#ORD-${order.id}`);
     const tableLabel = displayTableLabel || 'N/A';
     const dateStr = new Date(order.createdAt).toLocaleString();
     const payMethod = (order.paymentMethod || 'N/A').toUpperCase();
     const payStatus = order.paymentStatus || 'UNPAID';
-    const itemsHtml = (order.orderItems || []).map(item => {
-      const name = item.nameSnapshot || item.menuItem?.name || 'Item';
-      const price = item.priceSnapshot ?? item.price ?? 0;
-      return `<tr><td style="padding:8px 12px;border-bottom:1px solid #e5e5e5">${item.quantity} &times; ${name}</td><td style="padding:8px 12px;border-bottom:1px solid #e5e5e5;text-align:right">Rs ${(price * item.quantity).toFixed(2)}</td></tr>`;
+
+    const itemsHtml = roundsToPrint.map((rnd, idx) => {
+      const roundHeader = isCombined
+        ? `<tr><td colspan="2" style="padding:10px 12px;background:#fff7ed;font-weight:700;color:#c2410c;border-bottom:1px solid #fed7aa">Round ${idx + 1}: ${rnd.orderNumber || `#${rnd.id}`} (${rnd.paymentStatus || 'UNPAID'})</td></tr>`
+        : '';
+      const rndItems = (rnd.orderItems || []).map(item => {
+        const name = item.nameSnapshot || item.menuItem?.name || 'Item';
+        const price = item.priceSnapshot ?? item.price ?? 0;
+        const isCancelled = String(item.prepStatus || '').toUpperCase() === 'CANCELLED';
+        const style = isCancelled ? 'text-decoration:line-through;opacity:0.5;' : '';
+        return `<tr style="${style}"><td style="padding:8px 12px;border-bottom:1px solid #e5e5e5">${item.quantity} &times; ${name}${isCancelled ? ' (CANCELLED)' : ''}</td><td style="padding:8px 12px;border-bottom:1px solid #e5e5e5;text-align:right">Rs ${(price * item.quantity).toFixed(2)}</td></tr>`;
+      }).join('');
+      return roundHeader + rndItems;
     }).join('');
-    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Invoice ${orderNum}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;margin:0;padding:40px;color:#171717;background:#fff}h1{font-size:28px;margin:0 0 4px}h2{font-size:16px;color:#78716C;margin:0 0 24px;font-weight:500}.meta{display:flex;gap:32px;margin-bottom:24px;flex-wrap:wrap}.meta div{font-size:13px;color:#78716C}.meta strong{display:block;color:#171717;font-size:14px;margin-top:2px}table{width:100%;border-collapse:collapse;margin:16px 0}th{background:#fafaf9;padding:8px 12px;text-align:left;font-size:12px;text-transform:uppercase;color:#78716C;border-bottom:2px solid #e5e5e5}td{font-size:14px}.totals{margin-top:8px;text-align:right;font-size:15px}.totals strong{font-size:20px;color:#E85D2A}.footer{margin-top:32px;padding-top:16px;border-top:1px solid #e5e5e5;font-size:12px;color:#a8a29e;text-align:center}@media print{body{padding:20px}}</style></head><body><h1>Invoice</h1><h2>${orderNum}</h2><div class="meta"><div>Table<strong>${tableLabel}</strong></div><div>Date<strong>${dateStr}</strong></div><div>Payment<strong>${payMethod}</strong></div><div>Status<strong>${payStatus}</strong></div></div><table><thead><tr><th>Item</th><th style="text-align:right">Amount</th></tr></thead><tbody>${itemsHtml}</tbody></table><div class="totals"><div>Subtotal: Rs ${(order.subtotal || 0).toFixed(2)}</div><div>Tax: Rs ${(order.tax || 0).toFixed(2)}</div>${Number(order.discount) > 0 ? `<div>Discount: -Rs ${(order.discount || 0).toFixed(2)}</div>` : ''}<div><strong>Total: Rs ${(order.total || 0).toFixed(2)}</strong></div></div><div class="footer">ZovikPOS &bull; Thank you for your order!</div></body></html>`;
+
+    const combinedSubtotal = roundsToPrint.reduce((s, r) => s + Number(r.subtotal || 0), 0);
+    const combinedTax = roundsToPrint.reduce((s, r) => s + Number(r.tax || 0), 0);
+    const combinedDiscount = roundsToPrint.reduce((s, r) => s + Number(r.discount || 0), 0);
+    const combinedTotal = roundsToPrint.reduce((s, r) => s + Number(r.total || 0), 0);
+
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Invoice ${orderNum}</title><style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;margin:0;padding:40px;color:#171717;background:#fff}h1{font-size:28px;margin:0 0 4px}h2{font-size:16px;color:#78716C;margin:0 0 24px;font-weight:500}.meta{display:flex;gap:32px;margin-bottom:24px;flex-wrap:wrap}.meta div{font-size:13px;color:#78716C}.meta strong{display:block;color:#171717;font-size:14px;margin-top:2px}table{width:100%;border-collapse:collapse;margin:16px 0}th{background:#fafaf9;padding:8px 12px;text-align:left;font-size:12px;text-transform:uppercase;color:#78716C;border-bottom:2px solid #e5e5e5}td{font-size:14px}.totals{margin-top:8px;text-align:right;font-size:15px}.totals strong{font-size:20px;color:#E85D2A}.footer{margin-top:32px;padding-top:16px;border-top:1px solid #e5e5e5;font-size:12px;color:#a8a29e;text-align:center}@media print{body{padding:20px}}</style></head><body><h1>Invoice</h1><h2>${orderNum}</h2><div class="meta"><div>Table<strong>${tableLabel}</strong></div><div>Date<strong>${dateStr}</strong></div><div>Payment<strong>${payMethod}</strong></div><div>Status<strong>${payStatus}</strong></div></div><table><thead><tr><th>Item</th><th style="text-align:right">Amount</th></tr></thead><tbody>${itemsHtml}</tbody></table><div class="totals"><div>Subtotal: Rs ${combinedSubtotal.toFixed(2)}</div><div>Tax: Rs ${combinedTax.toFixed(2)}</div>${combinedDiscount > 0 ? `<div>Discount: -Rs ${combinedDiscount.toFixed(2)}</div>` : ''}<div><strong>Total: Rs ${combinedTotal.toFixed(2)}</strong></div></div><div class="footer">ZovikPOS &bull; Thank you for your order!</div></body></html>`;
     const blob = new Blob([html], { type: 'text/html' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -363,6 +429,15 @@ const OrderTrackingPage = () => {
   const currentStepIdx = getStepIndex(order.status);
   const isCompleted = order.status === 'COMPLETED';
   const isReady = order.status === 'READY';
+  const isEditableOrder = !['COMPLETED', 'CANCELLED', 'REFUNDED', 'REJECTED', 'PAYMENT_FAILED'].includes(order.status);
+  const originalLineItems = (order.orderItems || []).filter((item) => !item.isAddedAfterOrder);
+  const newlyAddedLineItems = (order.orderItems || []).filter((item) => Boolean(item.isAddedAfterOrder));
+  const originalAmountValue = Number(order.originalTotal) > 0 || Number(order.additionalTotal) > 0 || Number(order.refundedTotal) > 0
+    ? Number(order.originalTotal || 0)
+    : Number(order.total || 0);
+  const additionalAmountValue = Number(order.additionalTotal || 0);
+  const refundedAmountValue = Number(order.refundedTotal || 0);
+  const pendingAdditionalValue = Number(order.pendingAdditionalTotal || 0);
 
   // SVG Circular Ring Calculations
   const circleRadius = 72;
@@ -485,6 +560,23 @@ const OrderTrackingPage = () => {
             <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 rounded-2xl text-xs font-bold animate-fade-in flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
               <span>{tableUpdateSuccess}</span>
+            </div>
+          )}
+
+          {/* After Order Edit Realtime Notification */}
+          {editNotification && (
+            <div
+              role="status"
+              className={`p-3.5 rounded-2xl border text-xs font-bold flex items-center gap-2 ${
+                editNotification.type === 'error'
+                  ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                  : editNotification.type === 'info'
+                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
+                  : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              {editNotification.type === 'error' ? <AlertCircle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+              <span>{editNotification.text}</span>
             </div>
           )}
 
@@ -675,6 +767,39 @@ const OrderTrackingPage = () => {
             </ol>
           </section>
 
+          {/* Combined Table Rounds Switcher (when multiple rounds exist on same table) */}
+          {tableRounds.length > 1 && (
+            <section className="mb-4 p-4 rounded-2xl border border-amber-500/30 bg-amber-500/5 space-y-2.5">
+              <div className="flex items-center justify-between text-xs font-extrabold">
+                <span className="text-amber-600 dark:text-amber-400 uppercase tracking-wider">
+                  {displayTableLabel} — {tableRounds.length} Rounds
+                </span>
+                <span className="text-emerald-600 dark:text-emerald-400 font-mono">
+                  Combined Total: {formatPrice(tableRounds.reduce((s, r) => s + Number(r.total || 0), 0))}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {tableRounds.map((r, idx) => {
+                  const isCurrent = r.id === order.id || r.trackingToken === trackingToken;
+                  const isPaid = r.paymentStatus === 'PAID' || r.paymentStatus === 'VERIFIED' || ['PAID', 'PREPARING', 'READY', 'COMPLETED'].includes(r.status);
+                  return (
+                    <button
+                      key={r.id}
+                      onClick={() => navigate(`/customer/track/${r.trackingToken || r.id}`, { state: { tableRounds }, replace: true })}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-mono font-bold border transition-all cursor-pointer ${
+                        isCurrent
+                          ? 'bg-[#E85D2A] text-white border-[#E85D2A] shadow-sm'
+                          : 'bg-[var(--card-bg)] text-[var(--text-main)] border-[var(--border-color)] hover:border-[#E85D2A]/50'
+                      }`}
+                    >
+                      R{idx + 1}: {r.orderNumber || `#${r.id}`} ({formatPrice(r.total)}) {isPaid ? '✓' : ''}
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
           {/* Order Items Summary Hierarchy */}
           <section className="tracking-receipt">
             <div className="tracking-receipt__heading">
@@ -689,20 +814,97 @@ const OrderTrackingPage = () => {
               <span>{new Date(order.createdAt).toLocaleDateString()}</span>
             </div>
             <div className="tracking-receipt__items">
-              {order.orderItems?.map((item) => (
-                <div key={item.id} className="tracking-receipt__line">
-                  <div className="tracking-receipt__item-copy">
-                    <strong>{item.quantity} × {item.nameSnapshot || item.menuItem?.name}</strong>
-                    <span>{item.unit || '1 Portion'} · {formatPrice(item.priceSnapshot ?? item.price ?? 0)} each</span>
+              {/* Original Items Section */}
+              <div className="text-[10px] font-black uppercase tracking-wider text-stone-400 pt-1 pb-1">
+                Original Items ({originalLineItems.length})
+              </div>
+              {originalLineItems.map((item) => {
+                const isCancelled = item.prepStatus === 'CANCELLED';
+                const pendingCancel = (order.cancellationRequests || []).some((r) => r.orderItemId === item.id && r.status === 'PENDING');
+                return (
+                  <div key={item.id} className={`tracking-receipt__line${isCancelled ? ' opacity-55 line-through' : ''}`}>
+                    <div className="tracking-receipt__item-copy">
+                      <strong>{item.quantity} × {item.nameSnapshot || item.menuItem?.name}</strong>
+                      <span className="flex items-center gap-1.5 flex-wrap">
+                        <span>{formatPrice(item.priceSnapshot ?? item.price ?? 0)} each</span>
+                        {item.prepStatus && (
+                          <span className="px-1.5 py-0.5 rounded bg-stone-200/80 dark:bg-stone-800 text-[9px] font-black uppercase text-stone-600 dark:text-stone-300">
+                            {item.prepStatus}
+                          </span>
+                        )}
+                        {pendingCancel && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-[9px] font-black uppercase text-amber-500 inline-flex items-center gap-0.5">
+                            <Clock className="w-2.5 h-2.5" /> Cancel Pending
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <strong className="tracking-receipt__amount">
+                      {formatPrice((item.priceSnapshot ?? item.price ?? 0) * item.quantity)}
+                    </strong>
                   </div>
-                  <strong className="tracking-receipt__amount">
-                  {formatPrice((item.priceSnapshot ?? item.price ?? 0) * item.quantity)}
-                  </strong>
-                </div>
-              ))}
+                );
+              })}
+
+              {/* Newly Added Items Section */}
+              {newlyAddedLineItems.length > 0 && (
+                <>
+                  <div className="text-[10px] font-black uppercase tracking-wider text-[#E85D2A] pt-3 pb-1 flex items-center gap-1.5">
+                    <Sparkles className="w-3 h-3" /> Newly Added Items ({newlyAddedLineItems.length})
+                  </div>
+                  {newlyAddedLineItems.map((item) => {
+                    const isCancelled = item.prepStatus === 'CANCELLED';
+                    const isHeld = item.prepStatus === 'HELD';
+                    return (
+                      <div key={item.id} className={`tracking-receipt__line${isCancelled ? ' opacity-55 line-through' : ''}`}>
+                        <div className="tracking-receipt__item-copy">
+                          <strong>
+                            {item.quantity} × {item.nameSnapshot || item.menuItem?.name}
+                            {item.originalOrderItemId ? ' (Qty +)' : ''}
+                          </strong>
+                          <span className="flex items-center gap-1.5 flex-wrap">
+                            <span>{formatPrice(item.priceSnapshot ?? item.price ?? 0)} each</span>
+                            {item.addedAt && (
+                              <span className="text-[9px] text-stone-400">
+                                Added {new Date(item.addedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            )}
+                            <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                              isHeld
+                                ? 'bg-amber-500/15 text-amber-500'
+                                : isCancelled
+                                ? 'bg-rose-500/15 text-rose-500'
+                                : 'bg-orange-500/15 text-[#E85D2A]'
+                            }`}>
+                              {isHeld ? 'Awaiting Payment' : item.prepStatus}
+                            </span>
+                          </span>
+                        </div>
+                        <strong className="tracking-receipt__amount">
+                          {formatPrice((item.priceSnapshot ?? item.price ?? 0) * item.quantity)}
+                        </strong>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
             </div>
 
             <div className="tracking-receipt__totals">
+              {(additionalAmountValue > 0 || refundedAmountValue > 0 || pendingAdditionalValue > 0) && (
+                <>
+                  <div><span>Original Amount</span><strong>{formatPrice(originalAmountValue)}</strong></div>
+                  {additionalAmountValue > 0 && (
+                    <div><span>Additional Confirmed</span><strong className="text-[#E85D2A]">+{formatPrice(additionalAmountValue)}</strong></div>
+                  )}
+                  {pendingAdditionalValue > 0 && (
+                    <div><span>Pending Additional Payment</span><strong className="text-amber-500">{formatPrice(pendingAdditionalValue)}</strong></div>
+                  )}
+                  {refundedAmountValue > 0 && (
+                    <div><span>Refunded / Adjusted</span><strong className="is-discount">-{formatPrice(refundedAmountValue)}</strong></div>
+                  )}
+                </>
+              )}
               <div className="tracking-receipt__grand-total"><span>Total (Round {order.roundNumber || 1})</span><strong>{formatPrice(order.total || 0)}</strong></div>
               {sessionOrders.length > 1 && (
                 <div className="pt-2 mt-2 border-t border-dashed border-stone-200 dark:border-stone-700 flex justify-between text-xs font-black text-stone-600 dark:text-stone-300">
@@ -718,16 +920,30 @@ const OrderTrackingPage = () => {
         </div>
       </div>
 
-      <footer className="tracking-actions glass">
-        <Button variant="primary" onClick={() => navigate('/customer')} className="tracking-actions__more">
+      <footer className="tracking-actions glass" style={{ gridTemplateColumns: isEditableOrder ? '1fr 1fr 1fr' : '1fr 1fr' }}>
+        {isEditableOrder && (
+          <Button variant="primary" onClick={() => setShowEditModal(true)} className="tracking-actions__more">
+            <Pencil aria-hidden="true" />
+            Edit Order
+          </Button>
+        )}
+        <Button variant={isEditableOrder ? 'secondary' : 'primary'} onClick={() => navigate('/customer')} className={isEditableOrder ? 'tracking-actions__invoice' : 'tracking-actions__more'}>
           <ShoppingBag aria-hidden="true" />
-          Order more food
+          Order more
         </Button>
         <Button variant="secondary" onClick={handleDownloadInvoice} className="tracking-actions__invoice">
           <Download aria-hidden="true" />
-          Download Invoice
+          Invoice
         </Button>
       </footer>
+
+      <OrderEditModal
+        isOpen={showEditModal}
+        onClose={() => setShowEditModal(false)}
+        order={order}
+        onOrderUpdated={(updated) => setOrder(updated)}
+        onNotify={showEditToast}
+      />
     </div>
   );
 };

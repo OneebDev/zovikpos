@@ -230,6 +230,46 @@ const sendPaymentConfirmedEmail = async (order) => {
 
   const { text: itemsText, html: itemsHtml } = buildItemsHtml(orderItems || []);
 
+  // Load combined session/table rounds if multiple orders exist in the same dining session
+  let sessionRounds = [];
+  if (order.sessionId) {
+    try {
+      const { prisma } = require('../config/db');
+      sessionRounds = await prisma.order.findMany({
+        where: {
+          sessionId: order.sessionId,
+          status: { notIn: ['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'] },
+        },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true, orderNumber: true, total: true, paymentStatus: true, status: true },
+      });
+    } catch (err) {
+      console.warn('[Email] Could not load session rounds for combined invoice:', err.message);
+    }
+  }
+
+  const hasMultipleRounds = sessionRounds.length > 1;
+  const combinedTableTotal = sessionRounds.reduce((sum, r) => sum + Number(r.total || 0), 0);
+  const combinedRoundsText = hasMultipleRounds
+    ? `\n\nCombined Table Bill (${sessionRounds.length} Rounds):\n` +
+      sessionRounds.map((r, idx) => {
+        const paid = r.paymentStatus === 'PAID' || r.paymentStatus === 'VERIFIED' || ['PAID', 'PREPARING', 'READY', 'COMPLETED'].includes(r.status);
+        return `- Round ${idx + 1} (${r.orderNumber || `#${r.id}`}): ${formatCurrency(r.total)} ${paid ? '[PAID]' : '[DUE]'}`;
+      }).join('\n') +
+      `\nCombined Table Total: ${formatCurrency(combinedTableTotal)}`
+    : '';
+
+  const combinedRoundsHtml = hasMultipleRounds
+    ? `${divider()}<h2 class="email-text" style="margin:0 0 10px;color:#0f172a;font-size:16px;line-height:1.4;">Combined Table Bill (${sessionRounds.length} Rounds)</h2>` +
+      summaryBox([
+        ...sessionRounds.map((r, idx) => {
+          const paid = r.paymentStatus === 'PAID' || r.paymentStatus === 'VERIFIED' || ['PAID', 'PREPARING', 'READY', 'COMPLETED'].includes(r.status);
+          return [`Round ${idx + 1} (${r.orderNumber || `#${r.id}`})`, `${formatCurrency(r.total)} ${paid ? '✓' : '(Due)'}`];
+        }),
+        ['Combined Table Total', formatCurrency(combinedTableTotal), true],
+      ])
+    : '';
+
   let baseUrl = process.env.FRONTEND_URL || (process.env.NODE_ENV === 'production' ? 'https://zovik-pos.vercel.app' : 'http://localhost:5173');
   try {
     const configuredUrl = new URL(process.env.FRONTEND_URL || baseUrl);
@@ -247,7 +287,7 @@ const sendPaymentConfirmedEmail = async (order) => {
   const paymentMethod = isCOD ? 'Cash at counter' : (order.paymentMethod || 'Online');
   const dateTime = formatDateTime(order.createdAt);
   const preheader = `Receipt for order ${orderNum}. Payment received.`;
-  const bodyText = `${isCOD ? 'Your cash payment' : 'Your payment'} of ${amount} for order ${orderNum} has been ${isCOD ? 'received at the counter' : 'verified and confirmed'}.\n\nOrder Number: ${orderNum}\nTable: ${tableLabel}\nPayment Method: ${paymentMethod}\n${order.paymentTxId ? `Transaction reference: ${order.paymentTxId}\n` : ''}${dateTime ? `Order date and time: ${dateTime}\n` : ''}\nReceipt details:\n${itemsText}\n\nSubtotal: ${formatCurrency(order.subtotal)}\nTax: ${formatCurrency(order.tax)}\n${Number(order.discount) > 0 ? `Discount: ${formatCurrency(order.discount)}\n` : ''}Total Paid: ${amount}\n\nTrack your live order status: ${trackingUrl}`;
+  const bodyText = `${isCOD ? 'Your cash payment' : 'Your payment'} of ${amount} for order ${orderNum} has been ${isCOD ? 'received at the counter' : 'verified and confirmed'}.\n\nOrder Number: ${orderNum}\nTable: ${tableLabel}\nPayment Method: ${paymentMethod}\n${order.paymentTxId ? `Transaction reference: ${order.paymentTxId}\n` : ''}${dateTime ? `Order date and time: ${dateTime}\n` : ''}\nReceipt details:\n${itemsText}\n\nSubtotal: ${formatCurrency(order.subtotal)}\nTax: ${formatCurrency(order.tax)}\n${Number(order.discount) > 0 ? `Discount: ${formatCurrency(order.discount)}\n` : ''}Total Paid: ${amount}${combinedRoundsText}\n\nTrack your live order status: ${trackingUrl}`;
 
   const contentHtml = `${headline(isCOD ? 'Cash payment received' : 'Payment verified', 'Payment received', 'success')}
     ${bodyParagraph(isCOD
@@ -263,6 +303,7 @@ const sendPaymentConfirmedEmail = async (order) => {
     ])}
     ${itemsHtml ? `<h2 class="email-text" style="margin:0 0 10px;color:#0f172a;font-size:16px;line-height:1.4;">Receipt details</h2>${itemsHtml}` : ''}
     ${totalsTable({ subtotal: order.subtotal, tax: order.tax, discount: order.discount, total: order.total })}
+    ${combinedRoundsHtml}
     ${divider()}
     ${bodyParagraph('Follow your order as the kitchen prepares it.')}
     ${primaryButton(trackingUrl, 'Track my order')}`;
@@ -312,20 +353,72 @@ const sendOrderReadyEmail = async (order) => {
 const sendOrderCompletionEmail = async (order) => {
   const userEmail = order.customerEmail || order.user?.email || 'customer@pos.com';
   const orderNum = order.orderNumber || `#000${order.id}`;
-  const subject = `Order Completed: ${orderNum} - Thank You for Dining with Us!`;
+  const tableLabel = formatTableLabel({ tableLabel: order.tableLabel });
   const paid = ['PAID', 'VERIFIED'].includes(String(order.paymentStatus || '').toUpperCase());
   const totalLabel = paid ? 'Total paid' : 'Order total';
   const total = formatCurrency(order.total);
   const dateTime = formatDateTime(order.createdAt);
-  const preheader = `Thank you. Order ${orderNum} is complete.`;
-  const bodyText = `Thank you for dining with ZovikPOS. Order ${orderNum} is completed.\n${totalLabel}: ${total}\n${dateTime ? `Order date and time: ${dateTime}\n` : ''}We look forward to serving you again soon.`;
-  const contentHtml = `${headline('Thank you for dining with us', 'Completed', 'success')}
-    ${bodyParagraph(`Order <strong>${escapeHtml(orderNum)}</strong> is complete. We hope you enjoyed your meal.`)}
+
+  // Check if all rounds in this session are now COMPLETED
+  let allSessionRounds = [];
+  let allRoundsCompleted = false;
+  if (order.sessionId) {
+    try {
+      const { prisma } = require('../config/db');
+      allSessionRounds = await prisma.order.findMany({
+        where: {
+          sessionId: order.sessionId,
+          status: { notIn: ['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'] },
+        },
+        include: { orderItems: { include: { menuItem: true } } },
+        orderBy: { createdAt: 'asc' },
+      });
+      allRoundsCompleted = allSessionRounds.length > 1 && allSessionRounds.every((r) => r.status === 'COMPLETED');
+    } catch (err) {
+      console.warn('[Email] Could not load session rounds for final completion email:', err.message);
+    }
+  }
+
+  const combinedTotal = allRoundsCompleted
+    ? allSessionRounds.reduce((s, r) => s + Number(r.total || 0), 0)
+    : Number(order.total || 0);
+
+  const combinedText = allRoundsCompleted
+    ? `\n\nFinal Complete Table Receipt (${tableLabel} - ${allSessionRounds.length} Rounds):\n` +
+      allSessionRounds.map((r, idx) => {
+        const { text: rText } = buildItemsHtml(r.orderItems || []);
+        return `Round ${idx + 1} (${r.orderNumber || `#${r.id}`}): ${formatCurrency(r.total)}\n${rText}`;
+      }).join('\n\n') +
+      `\n\nCombined Grand Total: ${formatCurrency(combinedTotal)}`
+    : '';
+
+  const combinedHtml = allRoundsCompleted
+    ? `${divider()}<h2 class="email-text" style="margin:0 0 10px;color:#0f172a;font-size:16px;line-height:1.4;">Final Complete Table Receipt (${escapeHtml(tableLabel)} — ${allSessionRounds.length} Rounds)</h2>` +
+      allSessionRounds.map((r, idx) => {
+        const { html: rHtml } = buildItemsHtml(r.orderItems || []);
+        return `<p style="margin:12px 0 4px;font-weight:700;color:#c2410c;font-size:13px;">Round ${idx + 1}: ${escapeHtml(r.orderNumber || `#${r.id}`)} — ${escapeHtml(formatCurrency(r.total))}</p>${rHtml}`;
+      }).join('') +
+      totalsTable({ subtotal: combinedTotal, tax: 0, discount: 0, total: combinedTotal })
+    : '';
+
+  const subject = allRoundsCompleted
+    ? `Final Complete Receipt (${tableLabel}): ${allSessionRounds.length} Rounds Completed - ZovikPOS`
+    : `Order Completed: ${orderNum} - Thank You for Dining with Us!`;
+  const preheader = allRoundsCompleted
+    ? `All ${allSessionRounds.length} rounds for ${tableLabel} are complete. Grand Total: ${formatCurrency(combinedTotal)}.`
+    : `Thank you. Order ${orderNum} is complete.`;
+  const bodyText = `Thank you for dining with ZovikPOS. Order ${orderNum} is completed.\n${totalLabel}: ${total}\n${dateTime ? `Order date and time: ${dateTime}\n` : ''}${combinedText}\nWe look forward to serving you again soon.`;
+  const contentHtml = `${headline(allRoundsCompleted ? 'All rounds completed' : 'Thank you for dining with us', 'Completed', 'success')}
+    ${bodyParagraph(allRoundsCompleted
+      ? `All <strong>${allSessionRounds.length} rounds</strong> for <strong>${escapeHtml(tableLabel)}</strong> are now complete. Here is your final complete receipt.`
+      : `Order <strong>${escapeHtml(orderNum)}</strong> is complete. We hope you enjoyed your meal.`)}
     ${summaryBox([
       ['Order number', orderNum],
-      [totalLabel, total, true],
+      ['Table', tableLabel],
+      [allRoundsCompleted ? 'Grand total' : totalLabel, allRoundsCompleted ? formatCurrency(combinedTotal) : total, true],
       ['Order date and time', dateTime],
     ])}
+    ${combinedHtml}
     ${bodyParagraph('We look forward to serving you again soon.')}`;
 
   const htmlContent = emailWrapper('Order Completed', 'Thank you for dining with us', contentHtml, undefined, preheader);

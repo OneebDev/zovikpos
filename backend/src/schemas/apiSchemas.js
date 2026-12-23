@@ -160,6 +160,49 @@ const idParamSchema = z.object({
   id: z.string().regex(/^\d+$/, 'ID parameter must be a positive integer'),
 }).passthrough();
 
+// --- Order Modification Schemas ---
+const createOrderModificationSchema = z.object({
+  paymentMethod: z.string().trim().max(30).optional(),
+  note: z.string().trim().max(500).nullable().optional(),
+  idempotencyKey: z.string().trim().max(180).optional(),
+  items: z.array(
+    z.object({
+      menuItemId: z.union([z.number().int().positive(), z.string().regex(/^\d+$/)]),
+      quantity: z.union([z.number(), z.string()]).optional(),
+      originalOrderItemId: z.union([z.number().int().positive(), z.string().regex(/^\d+$/)]).nullable().optional(),
+    }).passthrough()
+  ).min(1, 'At least one item is required.'),
+}).passthrough();
+
+const itemCancelRequestSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+}).passthrough();
+
+const cancellationDecisionSchema = z.object({
+  approve: z.boolean(),
+  decisionNote: z.string().trim().max(500).nullable().optional(),
+  ingredientsConsumed: z.boolean().optional(),
+}).passthrough();
+
+const itemPrepStatusSchema = z.object({
+  prepStatus: z.enum(['PENDING', 'PREPARING', 'READY', 'SERVED']),
+}).passthrough();
+
+const orderItemParamsSchema = z.object({
+  id: z.string().regex(/^\d+$/, 'Order ID must be a positive integer'),
+  itemId: z.string().regex(/^\d+$/, 'Item ID must be a positive integer'),
+}).passthrough();
+
+const orderModParamsSchema = z.object({
+  id: z.string().regex(/^\d+$/, 'Order ID must be a positive integer'),
+  modificationId: z.string().regex(/^\d+$/, 'Modification ID must be a positive integer'),
+}).passthrough();
+
+const orderCancelParamsSchema = z.object({
+  id: z.string().regex(/^\d+$/, 'Order ID must be a positive integer'),
+  requestId: z.string().regex(/^\d+$/, 'Request ID must be a positive integer'),
+}).passthrough();
+
 module.exports = {
   registerSchema,
   loginSchema,
@@ -168,6 +211,13 @@ module.exports = {
   sessionStartSchema,
   sessionTransferSchema,
   createOrderSchema,
+  createOrderModificationSchema,
+  itemCancelRequestSchema,
+  cancellationDecisionSchema,
+  itemPrepStatusSchema,
+  orderItemParamsSchema,
+  orderModParamsSchema,
+  orderCancelParamsSchema,
   submitPaymentSchema,
   createTableSchema,
   updateTableSchema,

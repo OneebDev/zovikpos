@@ -306,6 +306,12 @@ const AdminDashboard = ({ user, onLogout }) => {
       socket.on('order:new', handleOrderSync);
       socket.on('order:update', handleOrderSync);
       socket.on('payment:verify', handleOrderSync);
+      socket.on('order:modification', handleOrderSync);
+      socket.on('order:items_added', handleOrderSync);
+      socket.on('order:cancellation_request', handleOrderSync);
+      socket.on('order:cancellation_decision', handleOrderSync);
+      socket.on('order:item_status', handleOrderSync);
+      socket.on('analytics:update', handleOrderSync);
       socket.on('inventory:update', handleInventorySync);
       socket.on('menu:update', handleMenuSync);
       socket.on('connect', handleConnectSync);
@@ -314,6 +320,12 @@ const AdminDashboard = ({ user, onLogout }) => {
         socket.off('order:new', handleOrderSync);
         socket.off('order:update', handleOrderSync);
         socket.off('payment:verify', handleOrderSync);
+        socket.off('order:modification', handleOrderSync);
+        socket.off('order:items_added', handleOrderSync);
+        socket.off('order:cancellation_request', handleOrderSync);
+        socket.off('order:cancellation_decision', handleOrderSync);
+        socket.off('order:item_status', handleOrderSync);
+        socket.off('analytics:update', handleOrderSync);
         socket.off('inventory:update', handleInventorySync);
         socket.off('menu:update', handleMenuSync);
         socket.off('connect', handleConnectSync);

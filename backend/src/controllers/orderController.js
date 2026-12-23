@@ -22,6 +22,7 @@ const { isValid, OrderStatus } = require('../utils/statusValues');
 const { roundMoney } = require('../utils/money');
 const { isSessionIdleExpired, touchSessionActivity } = require('../utils/sessionActivity');
 const { withDeadlockRetry, TX_OPTIONS } = require('../utils/dbRetry');
+const { FULL_ORDER_INCLUDE, enrichOrder } = require('../services/orderModificationService');
 
 // Statuses that count as an 'open' order for the per-session cap.
 // Exclude terminal statuses: COMPLETED, CANCELLED, PAYMENT_FAILED, REFUNDED.
@@ -391,6 +392,18 @@ const createOrder = async (req, res) => {
 
         const orderNumber = generateOrderNumber();
         const initialStatus = requestedMethod === 'COD' ? 'PENDING' : (paymentStatus === 'PENDING_VERIFICATION' ? 'PAYMENT_PENDING' : 'PENDING');
+        const initialPaymentStatus = paymentStatus || (requestedMethod === 'COD' ? 'UNPAID' : 'PENDING_VERIFICATION');
+        const initialItemPrepStatus = initialStatus === 'PAID' ? 'PENDING' : 'HELD';
+        const initialItemPaymentStatus = initialStatus === 'PAID' ? 'PAID' : initialPaymentStatus;
+        const now = new Date();
+        const itemsWithStatuses = orderItemsData.map((it) => ({
+          ...it,
+          isAddedAfterOrder: false,
+          paymentStatus: initialItemPaymentStatus,
+          prepStatus: initialItemPrepStatus,
+          addedAt: now,
+          kitchenReleasedAt: initialStatus === 'PAID' ? now : null,
+        }));
 
         // Problem D: Compute roundNumber for add-on orders on active tables
         let roundNumber = 1;
@@ -426,14 +439,30 @@ const createOrder = async (req, res) => {
           subtotal,
           tax,
           discount,
+          originalTotal: total,
+          additionalTotal: 0.0,
+          refundedTotal: 0.0,
           total,
-          paymentStatus: paymentStatus || (requestedMethod === 'COD' ? 'UNPAID' : 'PENDING_VERIFICATION'),
+          paymentStatus: initialPaymentStatus,
           paymentMethod: canonicalPaymentMethod,
           paymentTxId: paymentTxId || null,
           userId,
           orderItems: {
-            create: orderItemsData,
+            create: itemsWithStatuses,
           },
+        },
+      });
+
+      // Record initial payment ledger entry
+      await tx.orderPayment.create({
+        data: {
+          orderId: newOrder.id,
+          type: 'ORIGINAL',
+          amount: total,
+          method: canonicalPaymentMethod,
+          status: initialStatus === 'PAID' ? 'VERIFIED' : initialPaymentStatus,
+          txId: paymentTxId || null,
+          note: `Original order payment (${canonicalPaymentMethod})`,
         },
       });
 
@@ -447,11 +476,7 @@ const createOrder = async (req, res) => {
       const updatedWithTracking = await tx.order.update({
         where: { id: newOrder.id },
         data: { trackingToken },
-        include: {
-          table: { select: { id: true, tableNumber: true } },
-          orderItems: { include: { menuItem: true } },
-          user: { select: { id: true, name: true, email: true } },
-        },
+        include: FULL_ORDER_INCLUDE,
       });
 
       // Save initial OrderStatusHistory
@@ -486,7 +511,7 @@ const createOrder = async (req, res) => {
         }
       }
 
-      const finalizedOrder = withTableLabel({
+      const finalizedOrder = enrichOrder({
         ...updatedWithTracking,
         etaPrediction: etaSaved,
       });
@@ -628,9 +653,37 @@ const updateOrderStatus = async (req, res) => {
 
           // In-transaction inventory deduction / restoration (Option A)
           if (needsInventoryDeduction) {
+            const nowTs = new Date();
+            await tx.orderItem.updateMany({
+              where: { orderId: order.id, isAddedAfterOrder: false, prepStatus: { not: 'CANCELLED' } },
+              data: { paymentStatus: 'PAID', prepStatus: 'PENDING', kitchenReleasedAt: nowTs },
+            });
+            await tx.orderPayment.updateMany({
+              where: { orderId: order.id, type: 'ORIGINAL' },
+              data: { status: 'VERIFIED', verifiedByUserId: userId },
+            });
             await deductInventoryForConfirmedOrder(order.id, userId, tx);
           } else if (needsInventoryRestore) {
+            await tx.orderItem.updateMany({
+              where: { orderId: order.id, prepStatus: { not: 'CANCELLED' } },
+              data: { prepStatus: 'CANCELLED', cancelledAt: new Date() },
+            });
             await restoreInventoryForOrder(order.id, userId, note || `Order status updated to ${status}`, tx);
+          } else if (status === 'PREPARING') {
+            await tx.orderItem.updateMany({
+              where: { orderId: order.id, prepStatus: 'PENDING', prepStartedAt: null },
+              data: { prepStatus: 'PREPARING', prepStartedAt: new Date() },
+            });
+          } else if (status === 'READY') {
+            await tx.orderItem.updateMany({
+              where: { orderId: order.id, prepStatus: { in: ['PENDING', 'PREPARING'] } },
+              data: { prepStatus: 'READY', readyAt: new Date() },
+            });
+          } else if (status === 'COMPLETED') {
+            await tx.orderItem.updateMany({
+              where: { orderId: order.id, prepStatus: { in: ['PENDING', 'PREPARING', 'READY'] } },
+              data: { prepStatus: 'SERVED', servedAt: new Date() },
+            });
           }
 
           // Authoritative Actual Preparation Duration persistence for AI ETA
@@ -669,16 +722,10 @@ const updateOrderStatus = async (req, res) => {
 
           const fresh = await tx.order.findUnique({
             where: { id: order.id },
-            include: {
-              table: { select: { id: true, tableNumber: true } },
-              orderItems: { include: { menuItem: true } },
-              user: { select: { id: true, name: true, email: true } },
-              payment: true,
-              etaPrediction: true,
-            },
+            include: FULL_ORDER_INCLUDE,
           });
 
-          return withTableLabel(fresh);
+          return enrichOrder(fresh);
         }, TX_OPTIONS);
       });
     } catch (txErr) {
@@ -709,6 +756,26 @@ const updateOrderStatus = async (req, res) => {
       sendOrderReadyEmail(orderWithTableLabel).catch(err => console.error('[Email] Ready email error:', err.message));
     } else if (status === 'COMPLETED') {
       sendOrderCompletionEmail(orderWithTableLabel).catch(err => console.error('[Email] Completion email error:', err.message));
+      if (order.sessionId) {
+        setImmediate(async () => {
+          try {
+            const remaining = await prisma.order.count({
+              where: {
+                sessionId: order.sessionId,
+                status: { notIn: ['COMPLETED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED'] },
+              },
+            });
+            if (remaining === 0) {
+              await prisma.session.update({
+                where: { id: order.sessionId },
+                data: { status: 'COMPLETED', completedAt: new Date() },
+              });
+            }
+          } catch (err) {
+            console.error('[Session] Auto-complete session error:', err.message);
+          }
+        });
+      }
     } else if (['CANCELLED', 'REFUNDED', 'PAYMENT_FAILED'].includes(status)) {
       sendOrderCancellationEmail(orderWithTableLabel, status).catch(err => console.error('[Email] Cancel email error:', err.message));
     }
@@ -845,14 +912,7 @@ const getAllOrders = async (req, res) => {
       take = 10000;
     }
 
-    const include = {
-      table: { select: { id: true, tableNumber: true } },
-      orderItems: { include: { menuItem: true } },
-      user: { select: { id: true, name: true, email: true } },
-      payment: true,
-      etaPrediction: true,
-      statusHistory: { orderBy: { createdAt: 'asc' } },
-    };
+    const include = FULL_ORDER_INCLUDE;
     const exportSelect = {
       id: true,
       orderNumber: true,
@@ -895,7 +955,7 @@ const getAllOrders = async (req, res) => {
 
     const response = {
       orders: orders.map((o) => {
-        const labeled = withTableLabel(o);
+        const labeled = isAdminExport ? withTableLabel(o) : enrichOrder(o);
         const rNum = roundMap.get(o.id) || 1;
         return {
           ...labeled,
@@ -933,14 +993,7 @@ const getOrderById = async (req, res) => {
   try {
     const order = await prisma.order.findUnique({
       where: { id: parseInt(id, 10) },
-      include: {
-        table: { select: { id: true, tableNumber: true } },
-        orderItems: { include: { menuItem: true } },
-        user: { select: { id: true, name: true, email: true } },
-        payment: true,
-        etaPrediction: true,
-        statusHistory: { orderBy: { createdAt: 'asc' } },
-      },
+      include: FULL_ORDER_INCLUDE,
     });
 
     if (!order) {
@@ -976,7 +1029,7 @@ const getOrderById = async (req, res) => {
     }
 
     const trackedOrder = {
-      ...withTableLabel(order),
+      ...enrichOrder(order),
       roundNumber,
       isAddOn: roundNumber > 1,
     };
@@ -996,20 +1049,14 @@ const getOrderByTrackingToken = async (req, res) => {
   try {
     const order = await prisma.order.findUnique({
       where: { trackingToken: token },
-      include: {
-        table: { select: { id: true, tableNumber: true } },
-        orderItems: { include: { menuItem: true } },
-        etaPrediction: true,
-        payment: true,
-        statusHistory: { orderBy: { createdAt: 'asc' } },
-      },
+      include: FULL_ORDER_INCLUDE,
     });
 
     if (!order) {
       return res.status(404).json({ error: 'Order tracking record not found.' });
     }
 
-    return res.json({ order: withTableLabel(order) });
+    return res.json({ order: enrichOrder(order) });
   } catch (error) {
     console.error('Tracking error:', error);
     return res.status(500).json({ error: 'Failed to retrieve tracking info.' });

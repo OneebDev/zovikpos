@@ -4663,61 +4663,98 @@ const CustomerDashboard = ({ tableIdFromRoute, onLogout }) => {
                   </div>
                 )}
 
-                {/* Active Orders Banner — Unified Sleek ZovikPOS Style (Matches Image 2 exactly for 1 or multiple orders) */}
+                {/* Active Orders Banner — Unified Sleek ZovikPOS Style (Grouped by Table/Session) */}
                 {activeOrders.length > 0 && (
                   <div className="space-y-3">
-                    {activeOrders.map((ord) => (
-                      <div key={ord.id} className="customer-active-order">
-                        <div className="customer-active-order__top">
-                          <div className="flex items-center space-x-3 min-w-0">
-                            <div
-                              className="customer-active-order__indicator shrink-0"
-                              aria-hidden="true"
-                            >
-                              <span className="relative flex h-2.5 w-2.5 shrink-0">
-                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#E85D2A] opacity-60"></span>
-                                <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#E85D2A]"></span>
-                              </span>
-                            </div>
-                            <div>
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <strong
-                                  className="customer-active-order__number"
-                                  title={ord.orderNumber || `#${ord.id}`}
-                                >
-                                  Order {ord.orderNumber || `#${ord.id}`}
-                                </strong>
-                                <span
-                                  className={`customer-active-order__status customer-active-order__status--${String(ord.status || "").toLowerCase()}`}
-                                >
-                                  {ord.status}
+                    {Object.values(
+                      activeOrders.reduce((acc, ord) => {
+                        const key = ord.sessionId || (ord.tableId ? `table_${ord.tableId}` : `order_${ord.id}`);
+                        if (!acc[key]) acc[key] = [];
+                        acc[key].push(ord);
+                        return acc;
+                      }, {})
+                    ).map((groupOrders) => {
+                      const primaryOrd = groupOrders[0];
+                      const isMulti = groupOrders.length > 1;
+                      const combinedTotal = groupOrders.reduce((sum, o) => sum + Number(o.total || 0), 0);
+                      return (
+                        <div key={primaryOrd.sessionId || primaryOrd.id} className="customer-active-order">
+                          <div className="customer-active-order__top">
+                            <div className="flex items-center space-x-3 min-w-0">
+                              <div
+                                className="customer-active-order__indicator shrink-0"
+                                aria-hidden="true"
+                              >
+                                <span className="relative flex h-2.5 w-2.5 shrink-0">
+                                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#E85D2A] opacity-60"></span>
+                                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#E85D2A]"></span>
                                 </span>
                               </div>
-                              <p className="customer-active-order__table">
-                                <strong>
-                                  {resolveTableLabel({
-                                    ...ord,
-                                    forCustomer: true,
-                                  })}
-                                </strong>
-                              </p>
+                              <div>
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <strong
+                                    className="customer-active-order__number"
+                                    title={primaryOrd.orderNumber || `#${primaryOrd.id}`}
+                                  >
+                                    {isMulti
+                                      ? `${resolveTableLabel({ ...primaryOrd, forCustomer: true })} (${groupOrders.length} Rounds)`
+                                      : `Order ${primaryOrd.orderNumber || `#${primaryOrd.id}`}`}
+                                  </strong>
+                                  <span
+                                    className={`customer-active-order__status customer-active-order__status--${String(primaryOrd.status || "").toLowerCase()}`}
+                                  >
+                                    {primaryOrd.status}
+                                  </span>
+                                  {isMulti && (
+                                    <span className="text-xs font-extrabold text-emerald-600 dark:text-emerald-400">
+                                      Total: Rs. {combinedTotal.toFixed(0)}
+                                    </span>
+                                  )}
+                                </div>
+                                {isMulti ? (
+                                  <div className="mt-1 space-y-0.5 text-[11px] text-[var(--text-muted)]">
+                                    {groupOrders.map((r, idx) => {
+                                      const isPaid = r.paymentStatus === 'PAID' || r.paymentStatus === 'VERIFIED' || ['PAID', 'PREPARING', 'READY', 'COMPLETED'].includes(r.status);
+                                      return (
+                                        <div key={r.id} className="flex items-center gap-2">
+                                          <span className="font-mono font-semibold">{r.orderNumber || `#${r.id}`}</span>
+                                          <span>• Rs. {Number(r.total || 0).toFixed(0)}</span>
+                                          <span className={isPaid ? 'text-emerald-500 font-bold' : 'text-amber-500 font-bold'}>
+                                            {isPaid ? '✓' : `(${r.status})`}
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                ) : (
+                                  <p className="customer-active-order__table">
+                                    <strong>
+                                      {resolveTableLabel({
+                                        ...primaryOrd,
+                                        forCustomer: true,
+                                      })}
+                                    </strong>
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+                            <div className="customer-active-order__actions">
+                              <button
+                                onClick={() =>
+                                  navigate(
+                                    `/customer/track/${primaryOrd.trackingToken || primaryOrd.id}`,
+                                    { state: { tableRounds: groupOrders } },
+                                  )
+                                }
+                                className="customer-active-order__track"
+                              >
+                                <span>Track Order</span>
+                              </button>
                             </div>
                           </div>
-                          <div className="customer-active-order__actions">
-                            <button
-                              onClick={() =>
-                                navigate(
-                                  `/customer/track/${ord.trackingToken || ord.id}`,
-                                )
-                              }
-                              className="customer-active-order__track"
-                            >
-                              <span>Track Order</span>
-                            </button>
-                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 

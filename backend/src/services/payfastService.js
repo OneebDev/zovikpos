@@ -14,6 +14,46 @@ const getPayfastConfig = () => {
 };
 
 /**
+ * Builds a structured refund adjustment descriptor for the existing PayFast sandbox/gateway.
+ * Does NOT fabricate or simulate a settled gateway refund confirmation.
+ * @param {{ method?: string, originalTxId?: string|null, amount: number, orderNumber?: string }} params
+ */
+const buildRefundAdjustment = ({ method, originalTxId = null, amount, orderNumber = '' }) => {
+  const normalizedMethod = String(method || 'COD').trim().toUpperCase();
+  const isCash = normalizedMethod === 'COD' || normalizedMethod === 'CASH';
+  const safeAmount = Math.max(0, Number(amount) || 0);
+
+  if (safeAmount <= 0) {
+    return {
+      refundStatus: 'NOT_REQUIRED',
+      refundMethod: isCash ? 'COD' : (normalizedMethod === 'EASYPAISA' ? 'Easypaisa' : 'JazzCash'),
+      referenceTxId: null,
+      note: 'No paid amount owed for refund.',
+      requiresGatewayAction: false,
+    };
+  }
+
+  if (isCash) {
+    return {
+      refundStatus: 'CASH_ADJUSTED',
+      refundMethod: 'COD',
+      referenceTxId: originalTxId || null,
+      note: `Cash payable adjusted by Rs. ${safeAmount.toFixed(2)} for Order ${orderNumber}.`,
+      requiresGatewayAction: false,
+    };
+  }
+
+  const config = getPayfastConfig();
+  return {
+    refundStatus: 'REFUND_PENDING',
+    refundMethod: normalizedMethod === 'JAZZCASH' ? 'JazzCash' : 'Easypaisa',
+    referenceTxId: originalTxId || null,
+    note: `PayFast ${config.isSandbox ? 'sandbox' : 'gateway'} refund pending manual/API settlement of Rs. ${safeAmount.toFixed(2)}${originalTxId ? ` (orig tx: ${originalTxId})` : ''}.`,
+    requiresGatewayAction: true,
+  };
+};
+
+/**
  * Generate PayFast Signature (MD5 hash of URL-encoded key=value pairs ordered per PayFast spec).
  * @param {Record<string, any>} data
  * @param {string} [passphrase]
@@ -58,4 +98,5 @@ module.exports = {
   getPayfastConfig,
   generateSignature,
   validateSignature,
+  buildRefundAdjustment,
 };

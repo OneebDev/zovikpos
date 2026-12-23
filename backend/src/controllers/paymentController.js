@@ -6,6 +6,13 @@ const { deductInventoryForConfirmedOrder, restoreInventoryForOrder } = require('
 const { clearDashboardStatsCache } = require('./adminController');
 const { withTableLabel } = require('../utils/tableLabel');
 const { withDeadlockRetry, TX_OPTIONS } = require('../utils/dbRetry');
+const { recalculateOrderETA } = require('../services/etaService');
+const {
+  FULL_ORDER_INCLUDE,
+  enrichOrder,
+  confirmOrderModificationPayment,
+  failOrderModificationPayment,
+} = require('../services/orderModificationService');
 
 /**
  * Get current Payment Availability Settings (COD & Online)
@@ -269,19 +276,27 @@ const verifyTransaction = async (req, res) => {
           // In-transaction inventory deduction / restoration (Option A)
           // If deduction fails, entire transaction rolls back and order is NOT marked PAID
           if (approve && previousStatus !== 'PAID') {
+            const nowTs = new Date();
+            await tx.orderItem.updateMany({
+              where: { orderId: order.id, isAddedAfterOrder: false, prepStatus: { not: 'CANCELLED' } },
+              data: { paymentStatus: 'PAID', prepStatus: 'PENDING', kitchenReleasedAt: nowTs },
+            });
+            await tx.orderPayment.updateMany({
+              where: { orderId: order.id, type: 'ORIGINAL' },
+              data: { status: 'VERIFIED', verifiedByUserId: staffUserId },
+            });
             await deductInventoryForConfirmedOrder(order.id, staffUserId, tx);
           } else if (!approve && previousStatus !== 'REJECTED') {
+            await tx.orderItem.updateMany({
+              where: { orderId: order.id, isAddedAfterOrder: false, prepStatus: { not: 'CANCELLED' } },
+              data: { paymentStatus: 'FAILED', prepStatus: 'CANCELLED', cancelledAt: new Date() },
+            });
             await restoreInventoryForOrder(order.id, staffUserId, reason || 'Payment verification rejected by staff.', tx);
           }
 
           return await tx.order.findUnique({
             where: { id: order.id },
-            include: {
-              table: { select: { id: true, tableNumber: true } },
-              orderItems: { include: { menuItem: true } },
-              user: { select: { id: true, name: true, email: true } },
-              etaPrediction: true,
-            },
+            include: FULL_ORDER_INCLUDE,
           });
         }, TX_OPTIONS);
       });
@@ -305,7 +320,7 @@ const verifyTransaction = async (req, res) => {
       throw txErr;
     }
 
-    const orderWithTableLabel = withTableLabel(updatedOrder);
+    const orderWithTableLabel = enrichOrder(updatedOrder);
 
     // STEP 2: Emit to realtime layers strictly AFTER transaction commit
     emitToUser(orderWithTableLabel.userId, 'order:update', orderWithTableLabel);
@@ -355,7 +370,7 @@ const verifyTransaction = async (req, res) => {
  */
 const initiatePayfastPayment = async (req, res) => {
   try {
-    const { orderId } = req.body;
+    const { orderId, modificationId } = req.body;
     if (!orderId) {
       return res.status(400).json({ error: 'Order ID is required to initiate payment.' });
     }
@@ -372,8 +387,9 @@ const initiatePayfastPayment = async (req, res) => {
       return res.status(404).json({ error: 'Order not found.' });
     }
 
-    if (order.status === 'PAID') {
-      return res.status(400).json({ error: 'Order is already paid.' });
+    const userRole = String(req.user?.role || '').toUpperCase();
+    if (userRole === 'CUSTOMER' && order.userId !== req.user.id) {
+      return res.status(403).json({ error: 'You are not authorized to initiate payment for this order.' });
     }
 
     const { getPayfastConfig, generateSignature } = require('../services/payfastService');
@@ -381,6 +397,47 @@ const initiatePayfastPayment = async (req, res) => {
 
     const frontendBase = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
     const backendBase = (process.env.API_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+
+    // After Order Edit: PayFast payment for ONLY the additional amount
+    if (modificationId != null) {
+      const mod = await prisma.orderModification.findUnique({
+        where: { id: parseInt(modificationId, 10) },
+      });
+      if (!mod || mod.orderId !== order.id) {
+        return res.status(404).json({ error: 'Order modification not found.' });
+      }
+      if (mod.status !== 'PENDING_PAYMENT') {
+        return res.status(400).json({ error: `Cannot pay for modification in status "${mod.status}".` });
+      }
+      if (Number(mod.amountDelta) <= 0) {
+        return res.status(400).json({ error: 'Additional payment amount must be greater than zero.' });
+      }
+
+      const paymentData = {
+        merchant_id: config.merchantId,
+        merchant_key: config.merchantKey,
+        return_url: `${frontendBase}/customer/track/${order.trackingToken || order.orderNumber}?payment=success&modId=${mod.id}`,
+        cancel_url: `${frontendBase}/customer/track/${order.trackingToken || order.orderNumber}?payment=cancelled&modId=${mod.id}`,
+        notify_url: `${backendBase}/api/payments/payfast/notify`,
+        name_first: order.user?.name || 'Customer',
+        email_address: order.user?.email || 'customer@zovikpos.store',
+        m_payment_id: `mod:${mod.id}`,
+        amount: Number(mod.amountDelta).toFixed(2),
+        item_name: `Zovik POS Order #${order.orderNumber} Add-on #${mod.id}`,
+      };
+      paymentData.signature = generateSignature(paymentData, config.passphrase);
+
+      return res.json({
+        processUrl: config.processUrl,
+        paymentData,
+        modificationId: mod.id,
+        additionalAmount: Number(mod.amountDelta),
+      });
+    }
+
+    if (order.status === 'PAID') {
+      return res.status(400).json({ error: 'Order is already paid.' });
+    }
 
     // PayFast payment parameters
     const paymentData = {
@@ -429,9 +486,77 @@ const handlePayfastITN = async (req, res) => {
       return res.status(400).send('Invalid signature');
     }
 
-    const orderId = parseInt(pfData.m_payment_id, 10);
+    const rawPaymentId = String(pfData.m_payment_id || '').trim();
     const paymentStatus = String(pfData.payment_status || '').toUpperCase(); // 'COMPLETE', 'FAILED', 'CANCELLED'
     const pfPaymentId = pfData.pf_payment_id;
+
+    // ── AFTER ORDER EDIT: PayFast ITN for additional items (`mod:<modificationId>`) ──
+    if (rawPaymentId.startsWith('mod:')) {
+      const modId = parseInt(rawPaymentId.slice(4), 10);
+      if (!modId) {
+        return res.status(400).send('Invalid modification reference');
+      }
+
+      if (paymentStatus === 'COMPLETE') {
+        const confirmResult = await confirmOrderModificationPayment(modId, {
+          txId: pfPaymentId || `PF-MOD-${Date.now()}`,
+          sourceNote: `PayFast Sandbox add-on payment verified (${pfPaymentId || 'N/A'}).`,
+        });
+
+        let finalOrder = confirmResult.order;
+        if (!confirmResult.alreadyProcessed) {
+          if (confirmResult.inventoryItemsToEmit?.length) {
+            setImmediate(() => {
+              for (const item of confirmResult.inventoryItemsToEmit) {
+                emitToAdmin('inventory:update', item);
+                emitToVendor('inventory:update', item);
+              }
+            });
+          }
+          try {
+            await recalculateOrderETA(finalOrder.id);
+            const refreshed = await prisma.order.findUnique({ where: { id: finalOrder.id }, include: FULL_ORDER_INCLUDE });
+            if (refreshed) finalOrder = enrichOrder(refreshed);
+          } catch (etaErr) {
+            console.warn('[PayFast ITN] ETA recalculation warning:', etaErr.message);
+          }
+
+          emitToUser(finalOrder.userId, 'order:update', finalOrder);
+          emitToVendor('order:update', finalOrder);
+          emitToAdmin('order:update', finalOrder);
+          emitToKitchen('order:update', finalOrder);
+          emitToKitchen('order:items_added', {
+            orderId: finalOrder.id,
+            orderNumber: finalOrder.orderNumber,
+            modification: confirmResult.modification,
+            addedItems: confirmResult.addedItems,
+            addedAt: confirmResult.modification.completedAt || new Date().toISOString(),
+          });
+          emitToAdmin('analytics:update', { orderId: finalOrder.id, total: finalOrder.total });
+          emitToVendor('analytics:update', { orderId: finalOrder.id, total: finalOrder.total });
+          clearDashboardStatsCache();
+        }
+      } else if (['FAILED', 'CANCELLED'].includes(paymentStatus)) {
+        const failResult = await failOrderModificationPayment(modId, {
+          status: paymentStatus === 'CANCELLED' ? 'CANCELLED' : 'FAILED',
+          reason: `PayFast add-on payment ${paymentStatus.toLowerCase()}.`,
+        });
+        if (!failResult.alreadyProcessed) {
+          emitToUser(failResult.order.userId, 'order:update', failResult.order);
+          emitToVendor('order:update', failResult.order);
+          emitToAdmin('order:update', failResult.order);
+          emitToUser(failResult.order.userId, 'order:modification', {
+            orderId: failResult.order.id,
+            modification: failResult.modification,
+            failed: true,
+          });
+        }
+      }
+
+      return res.status(200).send('OK');
+    }
+
+    const orderId = parseInt(rawPaymentId, 10);
 
     if (!orderId) {
       return res.status(400).send('Missing order reference');
@@ -482,21 +607,24 @@ const handlePayfastITN = async (req, res) => {
           });
 
           // In-transaction atomic stock deduction
+          await tx.orderItem.updateMany({
+            where: { orderId: order.id, isAddedAfterOrder: false, prepStatus: { not: 'CANCELLED' } },
+            data: { paymentStatus: 'PAID', prepStatus: 'PENDING', kitchenReleasedAt: new Date() },
+          });
+          await tx.orderPayment.updateMany({
+            where: { orderId: order.id, type: 'ORIGINAL' },
+            data: { status: 'VERIFIED', txId: pfPaymentId || undefined },
+          });
           await deductInventoryForConfirmedOrder(order.id, null, tx);
 
           return await tx.order.findUnique({
             where: { id: order.id },
-            include: {
-              table: { select: { id: true, tableNumber: true } },
-              orderItems: { include: { menuItem: true } },
-              user: { select: { id: true, name: true, email: true } },
-              etaPrediction: true,
-            },
+            include: FULL_ORDER_INCLUDE,
           });
         }, TX_OPTIONS);
       });
 
-      const orderWithTableLabel = withTableLabel(updatedOrder);
+      const orderWithTableLabel = enrichOrder(updatedOrder);
 
       // Realtime notification: Direct to kitchen and customer (NO cashier manual approval required)
       emitToUser(orderWithTableLabel.userId, 'order:update', orderWithTableLabel);
@@ -547,7 +675,7 @@ const handlePayfastITN = async (req, res) => {
 const validatePayfastReturn = async (req, res) => {
   try {
     const { token } = req.params;
-    const { payment } = req.query;
+    const { payment, modId } = req.query;
 
     const order = await prisma.order.findFirst({
       where: {
@@ -556,16 +684,98 @@ const validatePayfastReturn = async (req, res) => {
           { orderNumber: token },
         ],
       },
-      include: {
-        table: { select: { id: true, tableNumber: true } },
-        orderItems: { include: { menuItem: true } },
-        user: { select: { id: true, name: true, email: true } },
-        etaPrediction: true,
-      },
+      include: FULL_ORDER_INCLUDE,
     });
 
     if (!order) {
       return res.status(404).json({ error: 'Order not found.' });
+    }
+
+    // ── AFTER ORDER EDIT: PayFast return for additional items ──
+    if (modId != null && modId !== '') {
+      const parsedModId = parseInt(modId, 10);
+      if (!parsedModId) {
+        return res.status(400).json({ error: 'Invalid modification ID.' });
+      }
+      const mod = await prisma.orderModification.findFirst({
+        where: { id: parsedModId, orderId: order.id },
+      });
+      if (!mod) {
+        return res.status(404).json({ error: 'Order modification not found.' });
+      }
+
+      if (payment === 'cancelled') {
+        const failResult = await failOrderModificationPayment(parsedModId, {
+          status: 'CANCELLED',
+          reason: 'PayFast add-on payment was cancelled by customer. Original order unaffected.',
+        });
+        if (!failResult.alreadyProcessed) {
+          emitToUser(failResult.order.userId, 'order:update', failResult.order);
+          emitToVendor('order:update', failResult.order);
+          emitToAdmin('order:update', failResult.order);
+          emitToUser(failResult.order.userId, 'order:modification', {
+            orderId: failResult.order.id,
+            modification: failResult.modification,
+            failed: true,
+          });
+        }
+        return res.json({
+          message: 'Additional payment was cancelled. Your original order remains completely unaffected.',
+          modification: failResult.modification,
+          order: failResult.order,
+        });
+      }
+
+      if (payment !== 'success') {
+        return res.status(400).json({ error: 'Invalid payment status query parameter.' });
+      }
+
+      const confirmResult = await confirmOrderModificationPayment(parsedModId, {
+        txId: `PF-MOD-RET-${parsedModId}-${Date.now()}`,
+        sourceNote: 'PayFast Sandbox add-on auto-verified on return.',
+      });
+
+      let finalOrder = confirmResult.order;
+      if (!confirmResult.alreadyProcessed) {
+        if (confirmResult.inventoryItemsToEmit?.length) {
+          setImmediate(() => {
+            for (const item of confirmResult.inventoryItemsToEmit) {
+              emitToAdmin('inventory:update', item);
+              emitToVendor('inventory:update', item);
+            }
+          });
+        }
+        try {
+          await recalculateOrderETA(finalOrder.id);
+          const refreshed = await prisma.order.findUnique({ where: { id: finalOrder.id }, include: FULL_ORDER_INCLUDE });
+          if (refreshed) finalOrder = enrichOrder(refreshed);
+        } catch (etaErr) {
+          console.warn('[PayFast Return] ETA recalculation warning:', etaErr.message);
+        }
+
+        emitToUser(finalOrder.userId, 'order:update', finalOrder);
+        emitToVendor('order:update', finalOrder);
+        emitToAdmin('order:update', finalOrder);
+        emitToKitchen('order:update', finalOrder);
+        emitToKitchen('order:items_added', {
+          orderId: finalOrder.id,
+          orderNumber: finalOrder.orderNumber,
+          modification: confirmResult.modification,
+          addedItems: confirmResult.addedItems,
+          addedAt: confirmResult.modification.completedAt || new Date().toISOString(),
+        });
+        emitToAdmin('analytics:update', { orderId: finalOrder.id, total: finalOrder.total });
+        emitToVendor('analytics:update', { orderId: finalOrder.id, total: finalOrder.total });
+        clearDashboardStatsCache();
+      }
+
+      return res.json({
+        message: confirmResult.alreadyProcessed
+          ? 'Additional payment was already verified.'
+          : 'Additional payment verified and new items sent to kitchen.',
+        modification: confirmResult.modification,
+        order: finalOrder,
+      });
     }
 
     // ── CASE 1: CUSTOMER CANCELLED PAYMENT AT PAYFAST CHECKOUT ──
@@ -648,21 +858,24 @@ const validatePayfastReturn = async (req, res) => {
           },
         });
 
+        await tx.orderItem.updateMany({
+          where: { orderId: order.id, isAddedAfterOrder: false, prepStatus: { not: 'CANCELLED' } },
+          data: { paymentStatus: 'PAID', prepStatus: 'PENDING', kitchenReleasedAt: new Date() },
+        });
+        await tx.orderPayment.updateMany({
+          where: { orderId: order.id, type: 'ORIGINAL' },
+          data: { status: 'VERIFIED' },
+        });
         await deductInventoryForConfirmedOrder(order.id, null, tx);
 
         return await tx.order.findUnique({
           where: { id: order.id },
-          include: {
-            table: { select: { id: true, tableNumber: true } },
-            orderItems: { include: { menuItem: true } },
-            user: { select: { id: true, name: true, email: true } },
-            etaPrediction: true,
-          },
+          include: FULL_ORDER_INCLUDE,
         });
       }, TX_OPTIONS);
     });
 
-    const orderWithTableLabel = withTableLabel(updatedOrder);
+    const orderWithTableLabel = enrichOrder(updatedOrder);
 
     // Broadcast directly to kitchen, cashier and customer
     emitToUser(orderWithTableLabel.userId, 'order:update', orderWithTableLabel);

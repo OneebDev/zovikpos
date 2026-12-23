@@ -55,6 +55,11 @@ model User {
   inventoryLogs InventoryLog[]
   receivings    InventoryReceiving[]
   disputes      Dispute[]
+  requestedModifications OrderModification[] @relation("ModificationRequestedBy")
+  approvedModifications  OrderModification[] @relation("ModificationApprovedBy")
+  verifiedOrderPayments  OrderPayment[]      @relation("OrderPaymentVerifiedBy")
+  requestedCancellations ItemCancellationRequest[] @relation("CancellationRequestedBy")
+  reviewedCancellations  ItemCancellationRequest[] @relation("CancellationReviewedBy")
 }
 
 model Session {
@@ -153,6 +158,10 @@ model Order {
   subtotal      Float                @default(0.0)
   tax           Float                @default(0.0)
   discount      Float                @default(0.0)
+  originalTotal Float                @default(0.0)
+  additionalTotal Float              @default(0.0)
+  refundedTotal Float                @default(0.0)
+  version       Int                  @default(1)
   total         Float
   paymentStatus String               @default("UNPAID") // UNPAID, PENDING_VERIFICATION, PAID, FAILED, REFUNDED
   paymentMethod String? // COD, Easypaisa, JazzCash
@@ -164,6 +173,9 @@ model Order {
   completedAt   DateTime?
   orderItems    OrderItem[]
   payment       Payment?
+  payments      OrderPayment[]
+  modifications OrderModification[]
+  cancellationRequests ItemCancellationRequest[]
   etaPrediction ETAPrediction?
   statusHistory OrderStatusHistory[]
   disputes      Dispute[]
@@ -173,15 +185,111 @@ model Order {
 }
 
 model OrderItem {
-  id            Int      @id @default(autoincrement())
-  orderId       Int
-  order         Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  menuItemId    Int
-  menuItem      MenuItem @relation(fields: [menuItemId], references: [id])
-  nameSnapshot  String // Preserves historical item name
-  priceSnapshot Float // Preserves historical item unit price
-  quantity      Int
-  subtotal      Float
+  id                  Int                       @id @default(autoincrement())
+  orderId             Int
+  order               Order                     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  menuItemId          Int
+  menuItem            MenuItem                  @relation(fields: [menuItemId], references: [id])
+  nameSnapshot        String // Preserves historical item name
+  priceSnapshot       Float // Preserves historical item unit price
+  quantity            Int
+  subtotal            Float
+  isAddedAfterOrder   Boolean                   @default(false)
+  paymentStatus       String                    @default("UNPAID") // UNPAID, PENDING_VERIFICATION, PAID, VERIFIED, FAILED, REFUNDED, CANCELLED
+  prepStatus          String                    @default("PENDING") // HELD, PENDING, PREPARING, READY, SERVED, CANCELLED
+  addedAt             DateTime                  @default(now())
+  kitchenReleasedAt   DateTime?
+  prepStartedAt       DateTime?
+  readyAt             DateTime?
+  servedAt            DateTime?
+  cancelledAt         DateTime?
+  inventoryDeductedAt DateTime?
+  inventoryRestoredAt DateTime?
+  originalOrderItemId Int?
+  modificationId      Int?
+  modification        OrderModification?        @relation(fields: [modificationId], references: [id], onDelete: SetNull)
+  cancellationRequests ItemCancellationRequest[]
+
+  @@index([orderId, prepStatus])
+  @@index([modificationId])
+}
+
+model OrderModification {
+  id                   Int                       @id @default(autoincrement())
+  orderId              Int
+  order                Order                     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  type                 String // ADD_ITEMS, INCREASE_QUANTITY, CANCEL_ITEM_REQUEST, CANCEL_ITEM_APPROVED, CANCEL_ITEM_REJECTED
+  status               String                    @default("PENDING_PAYMENT") // PENDING_PAYMENT, COMPLETED, FAILED, CANCELLED, PENDING_REVIEW, APPROVED, REJECTED
+  paymentMethod        String? // COD, Easypaisa, JazzCash
+  paymentStatus        String                    @default("UNPAID") // UNPAID, PENDING_VERIFICATION, VERIFIED, PAID, FAILED, REFUNDED, REFUND_PENDING, CASH_ADJUSTED, NOT_REQUIRED
+  paymentTxId          String?                   @unique
+  amountDelta          Float                     @default(0.0)
+  note                 String?
+  idempotencyKey       String?                   @unique
+  requestedByUserId    Int?
+  requestedByUser      User?                     @relation("ModificationRequestedBy", fields: [requestedByUserId], references: [id], onDelete: SetNull)
+  approvedByUserId     Int?
+  approvedByUser       User?                     @relation("ModificationApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  createdAt            DateTime                  @default(now())
+  updatedAt            DateTime                  @updatedAt
+  completedAt          DateTime?
+  items                OrderItem[]
+  payments             OrderPayment[]
+  cancellationRequests ItemCancellationRequest[]
+
+  @@index([orderId, createdAt])
+  @@index([status, paymentStatus])
+}
+
+model OrderPayment {
+  id               Int                @id @default(autoincrement())
+  orderId          Int
+  order            Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  modificationId   Int?
+  modification     OrderModification? @relation(fields: [modificationId], references: [id], onDelete: SetNull)
+  type             String // ORIGINAL, ADDITIONAL, REFUND
+  amount           Float
+  method           String // COD, Easypaisa, JazzCash
+  status           String             @default("PENDING_VERIFICATION") // UNPAID, PENDING_VERIFICATION, VERIFIED, PAID, FAILED, REFUND_PENDING, REFUNDED, CASH_ADJUSTED
+  txId             String?            @unique
+  originalTxId     String?
+  note             String?
+  verifiedByUserId Int?
+  verifiedByUser   User?              @relation("OrderPaymentVerifiedBy", fields: [verifiedByUserId], references: [id], onDelete: SetNull)
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  @@index([orderId, createdAt])
+  @@index([modificationId])
+}
+
+model ItemCancellationRequest {
+  id                  Int                @id @default(autoincrement())
+  orderId             Int
+  order               Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderItemId         Int
+  orderItem           OrderItem          @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  modificationId      Int?
+  modification        OrderModification? @relation(fields: [modificationId], references: [id], onDelete: SetNull)
+  status              String             @default("PENDING") // PENDING, APPROVED, REJECTED
+  reason              String?
+  decisionNote        String?
+  refundAmount        Float              @default(0.0)
+  refundMethod        String?
+  refundStatus        String             @default("NOT_REQUIRED") // NOT_REQUIRED, CASH_ADJUSTED, REFUND_PENDING, REFUNDED
+  restoreInventory    Boolean            @default(true)
+  ingredientsConsumed Boolean            @default(false)
+  requestedByUserId   Int?
+  requestedByUser     User?              @relation("CancellationRequestedBy", fields: [requestedByUserId], references: [id], onDelete: SetNull)
+  reviewedByUserId    Int?
+  reviewedByUser      User?              @relation("CancellationReviewedBy", fields: [reviewedByUserId], references: [id], onDelete: SetNull)
+  createdAt           DateTime           @default(now())
+  reviewedAt          DateTime?
+  updatedAt           DateTime           @updatedAt
+
+  @@index([orderId, status])
+  @@index([orderItemId, status])
+  @@index([status, createdAt])
 }
 
 model Payment {

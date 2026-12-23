@@ -58,9 +58,12 @@ const AdminKitchenMonitorView = ({ orders = [] }) => {
                 </div>
 
                 <div className="divide-y divide-[var(--border-color)] text-xs">
-                  {order.orderItems?.map((item) => (
-                    <div key={item.id} className="py-1 flex justify-between text-[var(--text-main)]">
-                      <span>{item.quantity}× {item.nameSnapshot || item.menuItem?.name}</span>
+                  {(order.orderItems || []).filter((it) => it.prepStatus !== 'HELD').map((item) => (
+                    <div key={item.id} className={`py-1 flex justify-between items-center gap-2 text-[var(--text-main)]${item.prepStatus === 'CANCELLED' ? ' opacity-50 line-through' : ''}`}>
+                      <span className="truncate">{item.quantity}× {item.nameSnapshot || item.menuItem?.name}</span>
+                      {item.isAddedAfterOrder && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[9px] font-black uppercase shrink-0">Newly Added</span>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -97,9 +100,12 @@ const AdminKitchenMonitorView = ({ orders = [] }) => {
                 </div>
 
                 <div className="divide-y divide-[var(--border-color)] text-xs">
-                  {order.orderItems?.map((item) => (
-                    <div key={item.id} className="py-1 flex justify-between text-[var(--text-main)]">
-                      <span>{item.quantity}× {item.nameSnapshot || item.menuItem?.name}</span>
+                  {(order.orderItems || []).filter((it) => it.prepStatus !== 'HELD').map((item) => (
+                    <div key={item.id} className={`py-1 flex justify-between items-center gap-2 text-[var(--text-main)]${item.prepStatus === 'CANCELLED' ? ' opacity-50 line-through' : ''}`}>
+                      <span className="truncate">{item.quantity}× {item.nameSnapshot || item.menuItem?.name}</span>
+                      {item.isAddedAfterOrder && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[9px] font-black uppercase shrink-0">Newly Added</span>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -143,9 +149,12 @@ const AdminKitchenMonitorView = ({ orders = [] }) => {
                 </div>
 
                 <div className="divide-y divide-[var(--border-color)] text-xs">
-                  {order.orderItems?.map((item) => (
-                    <div key={item.id} className="py-1 flex justify-between text-[var(--text-main)]">
-                      <span>{item.quantity}× {item.nameSnapshot || item.menuItem?.name}</span>
+                  {(order.orderItems || []).filter((it) => it.prepStatus !== 'HELD').map((item) => (
+                    <div key={item.id} className={`py-1 flex justify-between items-center gap-2 text-[var(--text-main)]${item.prepStatus === 'CANCELLED' ? ' opacity-50 line-through' : ''}`}>
+                      <span className="truncate">{item.quantity}× {item.nameSnapshot || item.menuItem?.name}</span>
+                      {item.isAddedAfterOrder && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[9px] font-black uppercase shrink-0">Newly Added</span>
+                      )}
                     </div>
                   ))}
                 </div>

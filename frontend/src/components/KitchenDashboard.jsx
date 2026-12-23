@@ -26,13 +26,18 @@ const KitchenDashboard = ({ user }) => {
   const [error, setError] = useState('');
   const [newOrderAlert, setNewOrderAlert] = useState(false);
   const [tableShiftAlert, setTableShiftAlert] = useState('');
+  const [modAlert, setModAlert] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [consumedFlags, setConsumedFlags] = useState({});
+  const [busyCancelReqId, setBusyCancelReqId] = useState(null);
+  const [busyItemStatusId, setBusyItemStatusId] = useState(null);
 
   // Item Check-Off State: { `${orderId}-${itemId}`: boolean }
 
   const [, setTick] = useState(0);
   const alertTimerRef = useRef(null);
   const shiftTimerRef = useRef(null);
+  const modTimerRef = useRef(null);
   // Tracks optimistic status changes so incoming socket events don't revert them
   const optimisticStatusRef = useRef({});
   const latestSequenceRef = useRef(0);
@@ -159,6 +164,56 @@ const KitchenDashboard = ({ user }) => {
       });
   }, [pendingStatusOrderIds, fetchActiveOrders, orders, writeOrders]);
 
+  const handleUpdateItemStatus = useCallback(async (orderId, itemId, nextPrepStatus) => {
+    if (busyItemStatusId === itemId) return;
+    setBusyItemStatusId(itemId);
+    setError('');
+    try {
+      const res = await api.put(`/orders/${orderId}/items/${itemId}/status`, { prepStatus: nextPrepStatus });
+      if (res.data?.order) {
+        latestSequenceByIdRef.current[String(orderId)] = ++latestSequenceRef.current;
+        setOrderStore((prev) => mergeOrderRecord(prev, res.data.order));
+      }
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to update item status.');
+    } finally {
+      setBusyItemStatusId(null);
+    }
+  }, [busyItemStatusId]);
+
+  const handleCancellationDecision = useCallback(async (orderId, requestId, approve, itemPrepStatus) => {
+    if (busyCancelReqId === requestId) return;
+    setBusyCancelReqId(requestId);
+    setError('');
+    const defaultConsumed = itemPrepStatus === 'PREPARING';
+    const ingredientsConsumed = consumedFlags[requestId] !== undefined ? consumedFlags[requestId] : defaultConsumed;
+    try {
+      const res = await api.put(`/orders/${orderId}/cancellation-requests/${requestId}/decision`, {
+        approve,
+        ingredientsConsumed: approve ? ingredientsConsumed : undefined,
+        decisionNote: approve ? 'Approved by kitchen staff.' : 'Rejected by kitchen staff based on preparation progress.',
+      }, {
+        headers: { 'Idempotency-Key': globalThis.crypto?.randomUUID?.() || `cancel-dec-${requestId}-${Date.now()}` },
+      });
+      if (res.data?.order) {
+        latestSequenceByIdRef.current[String(orderId)] = ++latestSequenceRef.current;
+        const updated = res.data.order;
+        if (['COMPLETED', 'CANCELLED'].includes(updated.status)) {
+          setOrderStore((prev) => { const next = { ...prev }; delete next[String(orderId)]; return next; });
+        } else {
+          setOrderStore((prev) => mergeOrderRecord(prev, updated));
+        }
+      }
+      setModAlert(approve ? 'Cancellation request approved.' : 'Cancellation request rejected.');
+      if (modTimerRef.current) clearTimeout(modTimerRef.current);
+      modTimerRef.current = setTimeout(() => setModAlert(''), 5000);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to process cancellation request.');
+    } finally {
+      setBusyCancelReqId(null);
+    }
+  }, [busyCancelReqId, consumedFlags]);
+
   // Real-time socket updates for kitchen
   useEffect(() => {
     mountedRef.current = true;
@@ -215,6 +270,23 @@ const KitchenDashboard = ({ user }) => {
         scheduleResync();
       };
 
+      const handleItemsAdded = (data) => {
+        playNotificationSoundRef.current();
+        setModAlert(`NEWLY ADDED items confirmed for Order ${data?.orderNumber || `#${data?.orderId}`}!`);
+        if (modTimerRef.current) clearTimeout(modTimerRef.current);
+        modTimerRef.current = setTimeout(() => setModAlert(''), 8000);
+        scheduleResync();
+      };
+
+      const handleCancelRequestEvent = (data) => {
+        playNotificationSoundRef.current();
+        const itemName = data?.cancellationRequest?.orderItem?.nameSnapshot || 'an item';
+        setModAlert(`Cancellation request received for "${itemName}" on Order ${data?.orderNumber || `#${data?.orderId}`}.`);
+        if (modTimerRef.current) clearTimeout(modTimerRef.current);
+        modTimerRef.current = setTimeout(() => setModAlert(''), 8000);
+        scheduleResync();
+      };
+
       const handleConnect = () => {
         scheduleResync();
         clearInterval(pollTimer);
@@ -227,6 +299,10 @@ const KitchenDashboard = ({ user }) => {
       socket.on('order:new', handleOrderNew);
       socket.on('order:update', handleOrderUpdate);
       socket.on('table:shift', handleTableShift);
+      socket.on('order:items_added', handleItemsAdded);
+      socket.on('order:cancellation_request', handleCancelRequestEvent);
+      socket.on('order:cancellation_decision', scheduleResync);
+      socket.on('order:item_status', scheduleResync);
       socket.on('connect', handleConnect);
       socket.on('disconnect', handleDisconnect);
       if (!socket.connected) handleDisconnect();
@@ -240,10 +316,15 @@ const KitchenDashboard = ({ user }) => {
         socket.off('order:new', handleOrderNew);
         socket.off('order:update', handleOrderUpdate);
         socket.off('table:shift', handleTableShift);
+        socket.off('order:items_added', handleItemsAdded);
+        socket.off('order:cancellation_request', handleCancelRequestEvent);
+        socket.off('order:cancellation_decision', scheduleResync);
+        socket.off('order:item_status', scheduleResync);
         socket.off('connect', handleConnect);
         socket.off('disconnect', handleDisconnect);
         if (alertTimerRef.current) clearTimeout(alertTimerRef.current);
         if (shiftTimerRef.current) clearTimeout(shiftTimerRef.current);
+        if (modTimerRef.current) clearTimeout(modTimerRef.current);
       };
     }
   }, [fetchActiveOrders]);
@@ -303,6 +384,142 @@ const KitchenDashboard = ({ user }) => {
     return diffMins >= 15;
   }).length;
 
+  const pendingCancelTotal = useMemo(
+    () => orders.reduce((sum, o) => sum + ((o.cancellationRequests || []).filter((r) => r.status === 'PENDING').length), 0),
+    [orders]
+  );
+
+  // Shared renderer for order items & pending cancellation requests (prevents duplicate cards, keeps timers intact)
+  const renderOrderItemsList = (order, accentTextClass = 'text-orange-400', accentBgClass = 'bg-orange-500/10 border-orange-500/20') => {
+    const visibleItems = (order.orderItems || []).filter((it) => it.prepStatus !== 'HELD');
+    const pendingReqs = (order.cancellationRequests || []).filter((r) => r.status === 'PENDING');
+
+    return (
+      <div className="space-y-2.5">
+        <div className="p-3 bg-[var(--card-bg)] rounded-xl border border-[var(--border-color)] space-y-2">
+          {visibleItems.map((item, idx) => {
+            const prep = String(item.prepStatus || 'PENDING').toUpperCase();
+            const isCancelled = prep === 'CANCELLED';
+            const nextStatus = prep === 'PENDING' ? 'PREPARING' : prep === 'PREPARING' ? 'READY' : prep === 'READY' ? 'SERVED' : null;
+            const nextLabel = prep === 'PENDING' ? 'Start' : prep === 'PREPARING' ? 'Ready' : prep === 'READY' ? 'Served' : null;
+            return (
+              <div
+                key={item.id || idx}
+                className={`flex flex-col gap-1 py-1.5 px-2 rounded-lg border border-transparent ${
+                  item.isAddedAfterOrder && !isCancelled ? 'bg-amber-500/10 border-amber-500/30' : ''
+                } ${isCancelled ? 'opacity-50 line-through' : ''}`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                    <span className="truncate text-[var(--text-main)] font-semibold">
+                      {item.nameSnapshot || item.name || item.menuItem?.name}
+                    </span>
+                    {item.isAddedAfterOrder && (
+                      <span className="px-1.5 py-0.5 bg-amber-500/25 text-amber-300 rounded text-[9px] font-black uppercase tracking-wider shrink-0">
+                        Newly Added
+                      </span>
+                    )}
+                    {item.originalOrderItemId && (
+                      <span className="text-[9px] font-bold text-amber-400 shrink-0">(Qty +)</span>
+                    )}
+                  </div>
+                  <span className={`${accentTextClass} ${accentBgClass} font-bold px-2 py-0.5 rounded text-[10px] border shrink-0 font-mono`}>
+                    × {item.quantity}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <div className="flex items-center gap-1.5 text-[var(--text-muted)] font-mono flex-wrap">
+                    <span className={`px-1.5 py-0.5 rounded font-bold uppercase ${
+                      prep === 'READY' || prep === 'SERVED'
+                        ? 'bg-emerald-500/15 text-emerald-400'
+                        : prep === 'PREPARING'
+                        ? 'bg-orange-500/15 text-orange-400'
+                        : prep === 'CANCELLED'
+                        ? 'bg-rose-500/15 text-rose-400'
+                        : 'bg-white/10 text-[var(--text-muted)]'
+                    }`}>
+                      {prep}
+                    </span>
+                    {item.isAddedAfterOrder && item.addedAt && (
+                      <span>Added {new Date(item.addedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                    )}
+                  </div>
+                  {nextStatus && !isCancelled && (
+                    <button
+                      type="button"
+                      disabled={busyItemStatusId === item.id}
+                      onClick={() => handleUpdateItemStatus(order.id, item.id, nextStatus)}
+                      className="px-2 py-0.5 rounded bg-white/10 hover:bg-orange-500/25 text-[var(--text-main)] text-[9px] font-black uppercase cursor-pointer disabled:opacity-40"
+                    >
+                      {busyItemStatusId === item.id ? '…' : `Mark ${nextLabel}`}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Pending Customer Item Cancellation Requests */}
+        {pendingReqs.length > 0 && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 space-y-2.5">
+            <span className="text-[10px] font-black uppercase tracking-wider text-rose-400 block">
+              Cancellation Request ({pendingReqs.length})
+            </span>
+            {pendingReqs.map((reqItem) => {
+              const targetItem = reqItem.orderItem || (order.orderItems || []).find((i) => i.id === reqItem.orderItemId);
+              const targetPrep = String(targetItem?.prepStatus || 'PENDING').toUpperCase();
+              const checked = consumedFlags[reqItem.id] !== undefined ? consumedFlags[reqItem.id] : targetPrep === 'PREPARING';
+              const busy = busyCancelReqId === reqItem.id;
+              return (
+                <div key={reqItem.id} className="p-2.5 rounded-lg bg-[var(--bg-color)] border border-rose-500/25 space-y-2 text-[11px]">
+                  <div className="flex justify-between gap-2">
+                    <strong className="text-[var(--text-main)]">
+                      {targetItem?.quantity || 1} × {targetItem?.nameSnapshot || 'Item'}
+                    </strong>
+                    <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400">
+                      {targetPrep}
+                    </span>
+                  </div>
+                  {reqItem.reason && (
+                    <p className="text-[10px] text-[var(--text-muted)] italic">&ldquo;{reqItem.reason}&rdquo;</p>
+                  )}
+                  <label className="flex items-center gap-1.5 text-[10px] text-[var(--text-muted)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => setConsumedFlags((prev) => ({ ...prev, [reqItem.id]: e.target.checked }))}
+                    />
+                    <span>Ingredients already consumed (skip stock restore)</span>
+                  </label>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleCancellationDecision(order.id, reqItem.id, true, targetPrep)}
+                      className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-black cursor-pointer disabled:opacity-50"
+                    >
+                      {busy ? '…' : 'Accept'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleCancellationDecision(order.id, reqItem.id, false, targetPrep)}
+                      className="flex-1 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/30 text-rose-400 text-[10px] font-black cursor-pointer disabled:opacity-50"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="responsive-shell staff-theme-root staff-kitchen-root min-h-screen text-[var(--text-main)] p-4 sm:p-6 flex flex-col space-y-5 relative overflow-x-hidden transition-colors duration-300 font-sans">
       <AppBackground />
@@ -333,6 +550,19 @@ const KitchenDashboard = ({ user }) => {
         </div>
       )}
 
+      {/* Visual flash alert for after-order edits & cancellation requests */}
+      {modAlert && (
+        <div className="bg-gradient-to-r from-amber-600 to-rose-600 text-white py-3 px-5 rounded-2xl flex justify-between items-center font-extrabold text-xs shadow-xl relative z-50 border border-amber-300/30">
+          <div className="flex items-center space-x-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{modAlert}</span>
+          </div>
+          <button onClick={() => setModAlert('')} className="text-white/80 hover:text-white cursor-pointer font-bold px-2">
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* ── LIVE KDS STATS & ACTION TOOLBAR ─────────────────────────────────── */}
       <div className="staff-kitchen-toolbar bg-[var(--card-bg)] border border-[var(--border-color)] p-4 rounded-2xl shadow-xl flex flex-wrap items-center justify-between gap-4 relative z-10">
         <div className="flex flex-wrap items-center gap-4">
@@ -355,6 +585,13 @@ const KitchenDashboard = ({ user }) => {
             <div className="flex items-center space-x-1.5 px-2.5 py-1 bg-rose-500/15 border border-rose-500/30 text-rose-400 rounded-lg text-xs font-bold animate-pulse">
               <AlertCircle className="w-3.5 h-3.5" />
               <span>{delayedCount} Delayed (&gt;15m)</span>
+            </div>
+          )}
+
+          {pendingCancelTotal > 0 && (
+            <div className="flex items-center space-x-1.5 px-2.5 py-1 bg-amber-500/15 border border-amber-500/30 text-amber-400 rounded-lg text-xs font-bold">
+              <AlertCircle className="w-3.5 h-3.5" />
+              <span>{pendingCancelTotal} Cancel Req</span>
             </div>
           )}
         </div>
@@ -464,27 +701,8 @@ const KitchenDashboard = ({ user }) => {
                       </span>
                     </div>
 
-                    {/* Item List (Tick boxes commented out) */}
-                    <div className="p-3 bg-[var(--card-bg)] rounded-xl border border-[var(--border-color)] space-y-2">
-                      {order.orderItems?.map((item, idx) => (
-                        <div
-                          key={item.id || idx}
-                          className="flex items-center justify-between text-xs font-medium py-1 px-1.5 rounded"
-                        >
-                          <div className="flex items-center space-x-2 min-w-0 pr-2">
-                            {/* Checkbox tick box commented out per user request:
-                            {isChecked ? <CheckSquare className="w-4 h-4 text-emerald-400 shrink-0" /> : <Square className="w-4 h-4 text-[var(--text-muted)] shrink-0" />}
-                            */}
-                            <span className="truncate text-[var(--text-main)]">
-                              {item.name || item.menuItem?.name}
-                            </span>
-                          </div>
-                          <span className="text-amber-400 font-bold bg-amber-500/10 px-2 py-0.5 rounded text-[10px] border border-amber-500/20 shrink-0 font-mono">
-                            × {item.quantity}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
+                    {/* Item List with Newly Added indicators, per-item status & cancel requests */}
+                    {renderOrderItemsList(order, 'text-amber-400', 'bg-amber-500/10 border-amber-500/20')}
 
                     <button
                       onClick={() => handleUpdateStatus(order.id, 'PREPARING')}
@@ -558,27 +776,8 @@ const KitchenDashboard = ({ user }) => {
                       </span>
                     </div>
 
-                    {/* Item List (Tick boxes commented out) */}
-                    <div className="p-3 bg-[var(--card-bg)] rounded-xl border border-[var(--border-color)] space-y-2">
-                      {order.orderItems?.map((item, idx) => (
-                        <div
-                          key={item.id || idx}
-                          className="flex items-center justify-between text-xs font-medium py-1 px-1.5 rounded"
-                        >
-                          <div className="flex items-center space-x-2 min-w-0 pr-2">
-                            {/* Checkbox tick box commented out per user request:
-                            {isChecked ? <CheckSquare className="w-4 h-4 text-emerald-400 shrink-0" /> : <Square className="w-4 h-4 text-[var(--text-muted)] shrink-0" />}
-                            */}
-                            <span className="truncate text-[var(--text-main)]">
-                              {item.name || item.menuItem?.name}
-                            </span>
-                          </div>
-                          <span className="text-orange-400 font-bold bg-orange-500/10 px-2 py-0.5 rounded text-[10px] border border-orange-500/20 shrink-0 font-mono">
-                            × {item.quantity}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
+                    {/* Item List with Newly Added indicators, per-item status & cancel requests */}
+                    {renderOrderItemsList(order, 'text-orange-400', 'bg-orange-500/10 border-orange-500/20')}
 
                     <button
                       onClick={() => handleUpdateStatus(order.id, 'READY')}
@@ -641,14 +840,7 @@ const KitchenDashboard = ({ user }) => {
                     </span>
                   </div>
 
-                  <div className="p-3 bg-[var(--card-bg)] rounded-xl border border-[var(--border-color)] space-y-2">
-                    {order.orderItems?.map((item, idx) => (
-                      <div key={idx} className="flex justify-between text-xs text-[var(--text-main)] font-medium">
-                        <span className="truncate pr-2">{item.name || item.menuItem?.name}</span>
-                        <span className="text-emerald-400 font-mono font-bold">× {item.quantity}</span>
-                      </div>
-                    ))}
-                  </div>
+                  {renderOrderItemsList(order, 'text-emerald-400', 'bg-emerald-500/15 border-emerald-500/30')}
 
                   <div className="p-2.5 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-center rounded-xl text-[10px] font-extrabold uppercase tracking-wide">
                     Waiting for customer counter pickup
