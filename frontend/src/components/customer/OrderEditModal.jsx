@@ -18,7 +18,7 @@ import {
   Loader2,
 } from 'lucide-react';
 
-const NON_CANCELLABLE_PREP = new Set(['READY', 'SERVED', 'PREPARED', 'COMPLETED', 'CANCELLED']);
+const NON_CANCELLABLE_PREP = new Set(['COMPLETED', 'CANCELLED']);
 
 const OrderEditModal = ({
   isOpen,

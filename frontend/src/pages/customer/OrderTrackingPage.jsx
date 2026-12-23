@@ -35,13 +35,13 @@ const OrderTrackingPage = () => {
     : sessionOrders.filter((o) => !['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.status));
 
   useEffect(() => {
-    if (!order?.sessionId || sessionOrders.length > 1) return;
-    api.get('/orders/my-orders').then((res) => {
+    if (!order?.sessionId) return;
+    api.get('/orders/my-orders', { params: { sessionId: order.sessionId } }).then((res) => {
       const list = Array.isArray(res.data?.orders) ? res.data.orders : (Array.isArray(res.data) ? res.data : []);
       const sameSession = list.filter((o) => o.sessionId === order.sessionId && !['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.status));
-      if (sameSession.length > 1) setSessionOrders(sameSession);
+      if (sameSession.length > 0) setSessionOrders(sameSession);
     }).catch(() => {});
-  }, [order?.sessionId, sessionOrders.length]);
+  }, [order?.sessionId, order?.id]);
   const displayTableLabel = resolveTableLabel({
     tableLabel: order?.tableLabel,
     tableNumber: order?.tableNumber,

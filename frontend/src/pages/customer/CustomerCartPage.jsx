@@ -486,7 +486,8 @@ const CustomerCartPage = ({ user }) => {
   };
 
   useEffect(() => {
-    if (!error || !error.includes('5 open orders') || !tableId) return undefined;
+    if ((!error || !error.includes('5 open orders')) && !tableSessionError) return undefined;
+    if (!tableId) return undefined;
     const socket = getSocket();
     if (!socket) return undefined;
     const handleOrderUpdate = async (updated) => {
@@ -494,13 +495,18 @@ const CustomerCartPage = ({ user }) => {
       if (['COMPLETED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED', 'REFUNDED'].includes(updated?.status)) {
         try {
           const res = await api.get(`/orders/table-open-count/${tableId}`);
-          if (Number(res.data?.count || 0) < 5) setError('');
+          if (Number(res.data?.count || 0) < 5) {
+            setError('');
+            setTableSessionError('');
+            setTableSessionReady(true);
+            setSessionCheckComplete(true);
+          }
         } catch {}
       }
     };
     socket.on('order:update', handleOrderUpdate);
     return () => socket.off('order:update', handleOrderUpdate);
-  }, [error, tableId]);
+  }, [error, tableSessionError, tableId]);
 
   // ─── Place order ─────────────────────────────────────────────────────────
   const executeOrderPlacement = async (overrideMethod, overrideTxId, autoCheckoutDone = true) => {
