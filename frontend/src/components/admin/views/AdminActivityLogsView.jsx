@@ -1,4 +1,4 @@
-﻿import ThemedSelect from '../../common/ThemedSelect';
+import ThemedSelect from '../../common/ThemedSelect';
 import { resolveTableLabel } from '../../../utils/customerTableLabel';
 import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
@@ -240,7 +240,7 @@ const AdminActivityLogsView = ({ logs = [], receivings = [], onRefresh, showToas
         }
       }
       // B. POS Order Deductions Grouping
-      else if (type === 'USAGE' || type === 'DEDUCT' || log.orderId || reason.toLowerCase().includes('order')) {
+      else if ((type === 'USAGE' || type === 'DEDUCT' || (log.orderId && Number(log.changeQty) < 0)) && type !== 'RESTOCK') {
         const orderId = log.orderId || (reason.match(/order\s*#?([A-Z0-9-]+)/i) ? reason.match(/order\s*#?([A-Z0-9-]+)/i)[1] : null);
         const orderKey = orderId ? `order_${orderId}` : `order_log_${log.id}`;
         const orderNum = log.order?.orderNumber || (orderId ? `ORD-${orderId}` : `ORD-${log.id}`);
@@ -267,6 +267,7 @@ const AdminActivityLogsView = ({ logs = [], receivings = [], onRefresh, showToas
           supplierName: supName || 'Legacy / Market Stock',
           invoiceNumber: invNum || '—',
           batchRemaining: batchRem,
+          quantityAfter: log.quantityAfter ?? null,
           reason: reason || 'Recipe stock deduction'
         };
 
@@ -1006,7 +1007,7 @@ const AdminActivityLogsView = ({ logs = [], receivings = [], onRefresh, showToas
                                       {ing.batches.map((b, bIdx) => (
                                         <tr key={b.id || bIdx} className="hover:bg-purple-500/5 transition-colors text-[11px] bg-[var(--bg-color)]/40">
                                           <td className="py-1.5 px-3 pl-6 font-sans text-[var(--text-muted)] flex items-center gap-1.5">
-                                            <span className="text-purple-400">â†³</span> Layer #{bIdx + 1}
+                                            <span className="text-purple-400">↳</span> Layer #{bIdx + 1}
                                           </td>
                                           <td className="py-1.5 px-3 text-right font-bold text-purple-300">
                                             -{b.quantity}
@@ -1066,7 +1067,11 @@ const AdminActivityLogsView = ({ logs = [], receivings = [], onRefresh, showToas
                                             {b.totalCost > 0 ? `PKR ${b.totalCost.toFixed(2)}` : '—'}
                                           </td>
                                           <td className="py-2.5 px-3 text-right text-emerald-400 font-bold">
-                                            {b.batchRemaining !== null ? `${b.batchRemaining} ${b.unit}` : '—'}
+                                            {b.batchRemaining !== null
+                                              ? `${b.batchRemaining} ${b.unit}`
+                                              : b.quantityAfter !== undefined && b.quantityAfter !== null
+                                                ? `${Number(b.quantityAfter).toFixed(2).replace(/\.?0+$/, '')} ${b.unit}`
+                                                : '—'}
                                           </td>
                                         </tr>
                                       );

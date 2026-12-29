@@ -1089,6 +1089,27 @@ const CustomerDashboard = ({ tableIdFromRoute, onLogout }) => {
   } = useCustomerMenu({
     enabled: sessionInitializationDone && !requiresTableQr,
   });
+
+  useEffect(() => {
+    const handleLiveMenuRefresh = () => {
+      refetchMenu();
+    };
+    const sock = getSocket();
+    if (sock) {
+      sock.on("inventoryUpdated", handleLiveMenuRefresh);
+      sock.on("menuUpdated", handleLiveMenuRefresh);
+      sock.on("orderStatusUpdated", handleLiveMenuRefresh);
+    }
+    const livePoll = setInterval(handleLiveMenuRefresh, 3000);
+    return () => {
+      clearInterval(livePoll);
+      if (sock) {
+        sock.off("inventoryUpdated", handleLiveMenuRefresh);
+        sock.off("menuUpdated", handleLiveMenuRefresh);
+        sock.off("orderStatusUpdated", handleLiveMenuRefresh);
+      }
+    };
+  }, [refetchMenu]);
   const previousMenuSnapshotRef = React.useRef(null);
 
   useEffect(() => {
@@ -2828,6 +2849,7 @@ const CustomerDashboard = ({ tableIdFromRoute, onLogout }) => {
   // ─── OTP Handlers ────────────────────────────────────────────────────────
   const STUDENT_EMAIL_REGEX =
     /^[0-9]{2}[a-zA-Z]{2,3}-[0-9]{1,4}-[a-zA-Z]{2,5}@students\.uitu\.edu\.pk$/i;
+  const STAFF_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@uitu\.edu\.pk$/i;
 
   const handleSendOtp = async (e) => {
     if (e) e.preventDefault();
@@ -2842,7 +2864,7 @@ const CustomerDashboard = ({ tableIdFromRoute, onLogout }) => {
       setOtpError("Please enter your UIT student email address.");
       return;
     }
-    if (!STUDENT_EMAIL_REGEX.test(cleanEmail)) {
+    if (!STUDENT_EMAIL_REGEX.test(cleanEmail) && !STAFF_EMAIL_REGEX.test(cleanEmail)) {
       setOtpError("Enter a valid UIT student email address.");
       return;
     }
@@ -4349,9 +4371,12 @@ const CustomerDashboard = ({ tableIdFromRoute, onLogout }) => {
 
             {/* System Error */}
             {error && !tableError && (
-              <div className="p-4 bg-rose-50 border border-rose-200 text-rose-600 rounded-2xl text-xs font-semibold flex items-center space-x-2.5 shadow-sm">
-                <AlertCircle className="w-5 h-5 shrink-0" />
-                <span>{error}</span>
+              <div className="p-4 bg-rose-50 border border-rose-200 text-rose-600 rounded-2xl text-xs font-semibold flex items-center justify-between gap-2.5 shadow-sm">
+                <div className="flex items-center space-x-2.5">
+                  <AlertCircle className="w-5 h-5 shrink-0" />
+                  <span>{error}</span>
+                </div>
+                <button type="button" onClick={() => setError("")} aria-label="Dismiss error" className="text-base leading-none px-1 hover:opacity-70">×</button>
               </div>
             )}
 
@@ -4449,10 +4474,13 @@ const CustomerDashboard = ({ tableIdFromRoute, onLogout }) => {
                           className="customer-auth-field-icon"
                           aria-hidden="true"
                         />
-                        <CheckCircle2
-                          className="customer-auth-valid-icon"
-                          aria-hidden="true"
-                        />
+                        {(STUDENT_EMAIL_REGEX.test((authEmail || "").trim()) ||
+                          STAFF_EMAIL_REGEX.test((authEmail || "").trim())) && (
+                          <CheckCircle2
+                            className="customer-auth-valid-icon"
+                            aria-hidden="true"
+                          />
+                        )}
                       </div>
                       {otpError &&
                       !otpSent &&
@@ -4471,7 +4499,7 @@ const CustomerDashboard = ({ tableIdFromRoute, onLogout }) => {
                           id="customer-auth-email-help"
                           className="customer-auth-field-help"
                         >
-                          Use your @students.uitu.edu.pk email
+                          Use your @students.uitu.edu.pk or @uitu.edu.pk email
                         </p>
                       )}
                     </div>
@@ -4489,10 +4517,17 @@ const CustomerDashboard = ({ tableIdFromRoute, onLogout }) => {
                           className="customer-auth-spinner"
                           aria-hidden="true"
                         />
+                      ) : cooldown > 0 ? (
+                        <span>Continue in {cooldown}s</span>
                       ) : (
                         <span>Continue</span>
                       )}
                     </button>
+                    {cooldown > 0 && (
+                      <p className="customer-auth-field-help" role="status">
+                        Please wait {cooldown}s before requesting a new code.
+                      </p>
+                    )}
                     <p className="customer-auth-trust">
                       <LockKeyhole aria-hidden="true" /> We only use your email
                       to verify your order.

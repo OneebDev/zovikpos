@@ -129,13 +129,12 @@ const verifyStockForQty = (menuItem, qty) => {
   const preparedStock = Math.max(0, menuItem.stock ?? 0);
   const hasRecipes = menuItem.recipeItems && menuItem.recipeItems.length > 0;
 
-  // 1. Prepared stock alone fully satisfies requested quantity
-  if (preparedStock >= qty) {
+  // Only use preparedStock when no recipe is mapped
+  if (!hasRecipes && preparedStock >= qty) {
     return null;
   }
 
-  // 2. Rule 4: Partial prepared portion + cook-to-order remainder fulfillment
-  const remainderQty = qty - preparedStock;
+  const remainderQty = hasRecipes ? qty : qty - preparedStock;
 
   if (hasRecipes) {
     let bottleneckItem = null;
@@ -166,7 +165,7 @@ const verifyStockForQty = (menuItem, qty) => {
     }
 
     const safeCookable = minCookable === Infinity ? 0 : Math.max(0, minCookable);
-    const totalAvailable = preparedStock + safeCookable;
+    const totalAvailable = safeCookable;
 
     if (bottleneckItem || remainderQty > safeCookable) {
       return {

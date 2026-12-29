@@ -2,6 +2,7 @@ import  { useCallback, useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api, { resolveBackendUrl } from '../../services/api';
 import { connectSocket, getSocket } from '../../services/socket';
+import { useCustomerMenu } from '../../hooks/useCustomerMenu';
 import { getETAPrediction } from '../../services/etaService';
 import { OtpInputBoxes } from '../../components/CustomerDashboard';
 import PhoneInput from '../../components/PhoneInput';
@@ -30,6 +31,15 @@ import {
 } from 'lucide-react';
 
 const CustomerCartPage = ({ user }) => {
+  const { menu: liveMenu = [], refetch: refetchLiveMenu } = useCustomerMenu({ enabled: true });
+  const liveMenuMap = new Map(liveMenu.map((m) => [String(m.id), m]));
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      refetchLiveMenu();
+    }, 3000);
+    return () => clearInterval(id);
+  }, [refetchLiveMenu]);
   const navigate = useNavigate();
 
   // ─── Online Mobile Wallet Payment Modal state ────────────────────────────
@@ -778,9 +788,19 @@ const CustomerCartPage = ({ user }) => {
         )}
         {/* Error Alert */}
         {error && (
-            <div className="customer-cart-error">
-            <AlertCircle aria-hidden="true" />
-            <span>{error}</span>
+          <div className="customer-cart-error" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <AlertCircle aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span>{error}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setError('')}
+              aria-label="Dismiss error"
+              style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', fontSize: '18px', lineHeight: 1, padding: '0 4px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+            >
+              ×
+            </button>
           </div>
         )}
 
@@ -807,7 +827,12 @@ const CustomerCartPage = ({ user }) => {
               <h2 className="customer-cart-section-title"><span>Your items</span><span className="customer-cart-count">{totalQty}</span></h2>
 
               <div className="customer-cart-rows">
-                {cartItems.map((item) => (
+                {cartItems.map((item) => {
+                  const liveItem = liveMenuMap.get(String(item.menuItemId || item.id));
+                  const maxStock = liveItem?.sellableStock ?? item.sellableStock ?? item.stock ?? null;
+                  const atMaxStock = maxStock !== null && item.quantity >= maxStock;
+                  const isOutOfStock = maxStock !== null && maxStock <= 0;
+                  return (
                   <div
                     key={item.id}
                     className="customer-cart-row"
@@ -826,6 +851,15 @@ const CustomerCartPage = ({ user }) => {
                               {item.unit}
                             </span>
                           )}
+                          {isOutOfStock ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-400">
+                              Out of Stock
+                            </span>
+                          ) : maxStock !== null && maxStock <= 5 ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400">
+                              Only {maxStock} left!
+                            </span>
+                          ) : null}
                         </div>
                         <span className="customer-cart-unit-price">
                           {formatPrice(item.price)} each
@@ -837,12 +871,21 @@ const CustomerCartPage = ({ user }) => {
                         <div className="customer-cart-stepper">
                           <button type="button" onClick={() => removeOneFromCart(item.id)} aria-label={`Remove one ${item.name}`} className="pressable">{item.quantity === 1 ? <Trash2 aria-hidden="true" /> : '−'}</button>
                           <span>{item.quantity}</span>
-                          <button type="button" onClick={() => addToCart(item)} aria-label={`Add one ${item.name}`} className="pressable">+</button>
+                          <button
+                            type="button"
+                            disabled={atMaxStock}
+                            onClick={() => addToCart(item)}
+                            aria-label={`Add one ${item.name}`}
+                            className={`pressable${atMaxStock ? ' opacity-40 cursor-not-allowed' : ''}`}
+                          >
+                            +
+                          </button>
                         </div>
                         {item.quantity > 1 && <button type="button" onClick={() => deleteFromCart(item.id)} aria-label={`Remove ${item.name} from cart`} className="customer-cart-remove icon-btn icon-btn--44 pressable"><Trash2 /></button>}
                       </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
               {/* AI ETA Card */}
               <section className="customer-cart-eta" aria-busy={etaLoading} aria-label="Estimated order time">

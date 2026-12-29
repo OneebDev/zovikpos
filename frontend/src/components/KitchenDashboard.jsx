@@ -632,9 +632,12 @@ const KitchenDashboard = ({ user }) => {
       </div>
 
       {error && (
-        <div className="p-4 bg-rose-500/15 border border-rose-500/30 text-rose-400 rounded-xl text-xs font-bold flex items-center space-x-2.5 relative z-10">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{error}</span>
+        <div className="p-4 bg-rose-500/15 border border-rose-500/30 text-rose-400 rounded-xl text-xs font-bold flex items-center justify-between gap-2.5 relative z-10">
+          <div className="flex items-center space-x-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button type="button" onClick={() => setError("")} aria-label="Dismiss error" className="text-base leading-none px-1 hover:opacity-70">×</button>
         </div>
       )}
 

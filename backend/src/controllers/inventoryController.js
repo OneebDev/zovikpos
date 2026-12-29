@@ -1132,8 +1132,7 @@ const getInventoryLogs = async (req, res) => {
           }
         }
       },
-      orderBy: { createdAt: 'desc' },
-      take: 250
+      orderBy: { createdAt: 'desc' }
     });
 
     // Enrich logs with order and ordered items details where orderId is present

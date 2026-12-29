@@ -5,7 +5,7 @@ const crypto = require('crypto');
 const { convertUnit } = require('../utils/unitConverter');
 
 const menuCache = new Map();
-const MENU_CACHE_TTL_MS = 10 * 1000;
+const MENU_CACHE_TTL_MS = 0; // Always serve live stock availability
 
 const clearMenuCache = () => menuCache.clear();
 
@@ -67,8 +67,8 @@ const getAllItems = async (req, res) => {
         ? (maxCookable === Infinity ? 0 : Math.max(0, maxCookable))
         : 0;
 
-      // Rule 4: Total sellable stock = pre-prepared portions + cook-to-order portions
-      const sellableStock = preparedStock + cookableStock;
+      const hasRecipes = item.recipeItems && item.recipeItems.length > 0;
+      const sellableStock = hasRecipes ? cookableStock : preparedStock;
 
       const isAvailable = Boolean(item.isActive && sellableStock > 0);
 

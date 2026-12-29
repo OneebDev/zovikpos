@@ -72,7 +72,7 @@ const createOrder = async (req, res) => {
     }
     const emailToValidate = customerEmail || customerUser.email;
     if (!validateStudentEmail(emailToValidate)) {
-      return res.status(400).json({ error: 'Please use a valid UIT student email address (<roll_number>@students.uitu.edu.pk).' });
+      return res.status(400).json({ error: 'Please use a valid UIT email address (@students.uitu.edu.pk or @uitu.edu.pk).' });
     }
   }
 
@@ -335,10 +335,10 @@ const createOrder = async (req, res) => {
           const rawPreparedStock = Math.max(0, menuItem.stock ?? 0);
           const effectivePreparedStock = Math.max(0, rawPreparedStock - pendingReservedQty);
 
-          // Rule 4: Partial prepared stock + cook-to-order fulfillment
-          const preparedToUse = Math.min(effectivePreparedStock, qty);
-          const cookToOrderQty = qty - preparedToUse;
+          // Always validate raw ingredients when recipes exist; only use prepared stock if no recipe is mapped
           const hasRecipes = menuItem.recipeItems && menuItem.recipeItems.length > 0;
+          const preparedToUse = hasRecipes ? 0 : Math.min(effectivePreparedStock, qty);
+          const cookToOrderQty = qty - preparedToUse;
 
           if (cookToOrderQty > 0) {
             if (!hasRecipes) {
@@ -352,24 +352,35 @@ const createOrder = async (req, res) => {
               throw err;
             }
 
-            // Cook-to-order: validate raw ingredients for cookToOrderQty only
+            // Cook-to-order: validate raw ingredients and compute exact available portions
+            let minCookable = Infinity;
+            let insufficientInv = false;
             for (const recipe of menuItem.recipeItems) {
               const invItem = recipe.inventoryItem;
               if (!invItem) continue;
-              const rawNeeded = recipe.quantity * cookToOrderQty;
-              let neededInInvUnit;
+              let neededPerOne;
               try {
-                neededInInvUnit = convertUnit(rawNeeded, recipe.unit, invItem.unit, invItem.packageConversions, invItem.name);
+                neededPerOne = convertUnit(recipe.quantity, recipe.unit, invItem.unit, invItem.packageConversions, invItem.name);
               } catch {
-                neededInInvUnit = rawNeeded;
+                neededPerOne = recipe.quantity;
               }
-              if ((invItem.stockLevel ?? 0) < neededInInvUnit) {
-                console.warn(`[OrderCreation] Insufficient raw inventory for "${invItem.name}" (ID ${invItem.id}). Needed: ${neededInInvUnit} ${invItem.unit}, Available: ${invItem.stockLevel} ${invItem.unit}. Dish: "${menuItem.name}"`);
-                const err = new Error('Sorry! This dish is temporarily unavailable right now.');
-                err.code = 'ITEM_UNAVAILABLE';
-                err.itemName = menuItem.name;
-                throw err;
+              const avail = Math.max(0, invItem.stockLevel ?? 0);
+              const possible = neededPerOne > 0 ? Math.floor(avail / neededPerOne) : 0;
+              if (possible < minCookable) minCookable = possible;
+              if (avail < neededPerOne * cookToOrderQty) {
+                insufficientInv = true;
               }
+            }
+            if (insufficientInv) {
+              const safeCookable = minCookable === Infinity ? 0 : Math.max(0, minCookable);
+              const err = new Error(
+                safeCookable > 0
+                  ? `Only ${safeCookable} portion${safeCookable > 1 ? 's' : ''} available for "${menuItem.name}".`
+                  : `Sorry! "${menuItem.name}" is temporarily unavailable right now.`
+              );
+              err.code = safeCookable > 0 ? 'INSUFFICIENT_STOCK' : 'ITEM_UNAVAILABLE';
+              err.itemName = menuItem.name;
+              throw err;
             }
           }
 
@@ -617,7 +628,9 @@ const updateOrderStatus = async (req, res) => {
     // ADMIN has universal permission
 
     // STEP 1: Fast minimal transaction — only order update + status history (no heavy inventory)
-    const needsInventoryDeduction = status === 'PAID' && previousStatus !== 'PAID';
+    const DEDUCT_STATUSES = ['READY', 'COMPLETED', 'SERVED'];
+    const needsInventoryDeduction =
+      DEDUCT_STATUSES.includes(status) && !DEDUCT_STATUSES.includes(previousStatus);
     const needsInventoryRestore = ['CANCELLED', 'REFUNDED', 'PAYMENT_FAILED'].includes(status) && !['CANCELLED', 'REFUNDED', 'PAYMENT_FAILED'].includes(previousStatus);
 
     const updatePayload = { status };

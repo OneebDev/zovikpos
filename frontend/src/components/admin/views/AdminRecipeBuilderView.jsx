@@ -915,6 +915,17 @@ const AdminRecipeBuilderView = ({ inventory = [], onRefresh, showToast, onOpenAd
                             <span>Catalog Unit: <strong>{invUnit}</strong></span>
                             <span>•</span>
                             <span>Unit Cost: <strong>Rs.{unitCost} / {invUnit}</strong></span>
+                            {inv && (
+                              <>
+                                <span>•</span>
+                                <span>
+                                  In Stock:{' '}
+                                  <strong className={Number(inv.stockLevel ?? 0) > 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                                    {Number(inv.stockLevel ?? 0).toFixed(2).replace(/\.?0+$/, '')} {invUnit}
+                                  </strong>
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
 

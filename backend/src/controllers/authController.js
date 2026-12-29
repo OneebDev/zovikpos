@@ -202,10 +202,12 @@ const getProfile = async (req, res) => {
 };
 
 const UIT_STUDENT_EMAIL_REGEX = /^[0-9]{2}[a-zA-Z]{2,3}-[0-9]{1,4}-[a-zA-Z]{2,5}@students\.uitu\.edu\.pk$/i;
+const UIT_STAFF_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@uitu\.edu\.pk$/i;
 
 const validateStudentEmail = (email) => {
   if (!email || typeof email !== 'string') return false;
-  return UIT_STUDENT_EMAIL_REGEX.test(email.trim().toLowerCase());
+  const normalized = email.trim().toLowerCase();
+  return UIT_STUDENT_EMAIL_REGEX.test(normalized) || UIT_STAFF_EMAIL_REGEX.test(normalized);
 };
 
 const extractStudentRollNumber = (email) => {
@@ -226,10 +228,10 @@ const sendOTP = async (req, res) => {
 
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Validate strict UIT student email domain and format (e.g. 23SP-051-SE@students.uitu.edu.pk)
+  // Validate UIT student (@students.uitu.edu.pk) or staff/teacher (@uitu.edu.pk) email
   if (!validateStudentEmail(normalizedEmail)) {
     return res.status(400).json({
-      error: 'Please enter a valid UIT student email address (e.g., 23SP-051-SE@students.uitu.edu.pk). Only @students.uitu.edu.pk domain is permitted.',
+      error: 'Please enter a valid UIT email address (@students.uitu.edu.pk or @uitu.edu.pk).',
     });
   }
 
@@ -328,9 +330,9 @@ const verifyOTP = async (req, res) => {
 
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Validate strict UIT student email domain and format
+  // Validate UIT student or staff/teacher email
   if (!validateStudentEmail(normalizedEmail)) {
-    return res.status(400).json({ error: 'Please enter a valid UIT student email address (e.g., 23SP-051-SE@students.uitu.edu.pk).' });
+    return res.status(400).json({ error: 'Please enter a valid UIT email address (@students.uitu.edu.pk or @uitu.edu.pk).' });
   }
 
   // Server-side enforcement: Check if student account is blocked

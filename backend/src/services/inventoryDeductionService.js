@@ -172,30 +172,31 @@ const deductInventoryForConfirmedOrder = async (orderId, userId = null, tx = nul
       const itemQty = orderItem.quantity;
       if (!menuItem) continue;
 
-      // Rule 2 & Rule 4: Deduct prepared portion without ever dropping below 0
-      const currentPreparedStock = Math.max(0, menuItem.stock ?? 0);
-      const preparedDeduct = Math.min(currentPreparedStock, itemQty);
-      const cookToOrderDeduct = itemQty - preparedDeduct;
-
-      if (preparedDeduct > 0) {
-        await db.menuItem.update({
-          where: { id: menuItem.id },
-          data: { stock: { decrement: preparedDeduct } }
-        });
-        console.log(`[InventoryDeduction] Item "${orderItem.nameSnapshot}" (Order #${order.orderNumber}): deducted ${preparedDeduct} prepared portion(s). Remaining: ${currentPreparedStock - preparedDeduct}`);
-      }
-
-      // If cookToOrderDeduct <= 0, no raw ingredients need to be deducted
-      if (cookToOrderDeduct <= 0) {
-        await db.orderItem.update({
-          where: { id: orderItem.id },
-          data: { inventoryDeductedAt: new Date() },
-        });
-        continue;
-      }
-
-      // Check if menuItem has explicit RecipeItems mapped
+      // Always deduct raw ingredients when recipes exist; only use prepared stock if no recipe is mapped
       const recipes = menuItem?.recipeItems || [];
+      let cookToOrderDeduct = itemQty;
+
+      if (recipes.length === 0) {
+        const currentPreparedStock = Math.max(0, menuItem.stock ?? 0);
+        const preparedDeduct = Math.min(currentPreparedStock, itemQty);
+        cookToOrderDeduct = itemQty - preparedDeduct;
+
+        if (preparedDeduct > 0) {
+          await db.menuItem.update({
+            where: { id: menuItem.id },
+            data: { stock: { decrement: preparedDeduct } }
+          });
+          console.log(`[InventoryDeduction] Item "${orderItem.nameSnapshot}" (Order #${order.orderNumber}): deducted ${preparedDeduct} prepared portion(s). Remaining: ${currentPreparedStock - preparedDeduct}`);
+        }
+
+        if (cookToOrderDeduct <= 0) {
+          await db.orderItem.update({
+            where: { id: orderItem.id },
+            data: { inventoryDeductedAt: new Date() },
+          });
+          continue;
+        }
+      }
 
       if (recipes.length > 0) {
         for (const recipe of recipes) {
@@ -221,11 +222,12 @@ const deductInventoryForConfirmedOrder = async (orderId, userId = null, tx = nul
             where: { id: invItem.id },
             select: { stockLevel: true, costPrice: true, name: true }
           });
-          const qtyBefore = currentInv?.stockLevel ?? invItem.stockLevel;
+          const qtyBefore = Math.max(0, currentInv?.stockLevel ?? invItem.stockLevel);
+          const actualDeduct = Math.min(qtyBefore, convertedQty);
 
           const updatedInv = await db.inventoryItem.update({
             where: { id: invItem.id },
-            data: { stockLevel: { decrement: convertedQty } }
+            data: { stockLevel: { decrement: actualDeduct } }
           });
           const qtyAfter = updatedInv.stockLevel;
 

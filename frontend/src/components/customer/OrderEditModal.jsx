@@ -66,6 +66,18 @@ const OrderEditModal = ({
     }).finally(() => setMenuLoading(false));
   }, [isOpen]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const id = setInterval(() => {
+      api.get('/menu').then((res) => {
+        if (Array.isArray(res.data?.items)) {
+          setMenuItems(res.data.items.filter((it) => it.isActive !== false));
+        }
+      }).catch(() => {});
+    }, 3000);
+    return () => clearInterval(id);
+  }, [isOpen]);
+
   const filteredMenu = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return menuItems;
@@ -332,7 +344,9 @@ const OrderEditModal = ({
                 <div className="space-y-2">
                   {filteredMenu.map((item) => {
                     const qty = additions[`new:${item.id}`]?.quantity || 0;
-                    const outOfStock = item.isAvailable === false || (item.sellableStock ?? item.stock ?? 1) <= 0;
+                    const maxStock = item.sellableStock ?? item.stock ?? null;
+                    const outOfStock = item.isAvailable === false || (maxStock !== null && maxStock <= 0);
+                    const atMaxStock = maxStock !== null && qty >= maxStock;
                     return (
                       <div
                         key={item.id}
@@ -343,11 +357,13 @@ const OrderEditModal = ({
                         }`}
                       >
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <strong className="text-xs font-extrabold text-stone-900 dark:text-white truncate">{item.name}</strong>
-                            {outOfStock && (
+                            {outOfStock ? (
                               <span className="text-[9px] uppercase font-black px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-500">Out of stock</span>
-                            )}
+                            ) : maxStock !== null && maxStock <= 5 ? (
+                              <span className="text-[9px] uppercase font-black px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500">Only {maxStock} left!</span>
+                            ) : null}
                           </div>
                           <span className="text-[11px] font-bold text-stone-500 dark:text-stone-400">
                             {formatPrice(item.price)} • {item.category || 'Menu'}
@@ -367,7 +383,7 @@ const OrderEditModal = ({
                           <span className="w-6 text-center text-xs font-black font-mono text-stone-900 dark:text-white">{qty}</span>
                           <button
                             type="button"
-                            disabled={outOfStock}
+                            disabled={outOfStock || atMaxStock}
                             onClick={() => adjustNewItemQty(item, 1)}
                             className="w-8 h-8 rounded-lg bg-[#E85D2A] text-white flex items-center justify-center disabled:opacity-30 cursor-pointer"
                             aria-label={`Increase quantity for ${item.name}`}
@@ -394,6 +410,10 @@ const OrderEditModal = ({
               ) : (
                 originalItems.map((oi) => {
                   const extraQty = additions[`inc:${oi.id}`]?.quantity || 0;
+                  const liveMenuItem = (menuItems || []).find((m) => m.id === oi.menuItemId);
+                  const maxStock = liveMenuItem?.sellableStock ?? liveMenuItem?.stock ?? null;
+                  const outOfStock = liveMenuItem?.isAvailable === false || (maxStock !== null && maxStock <= 0);
+                  const atMaxStock = maxStock !== null && extraQty >= maxStock;
                   return (
                     <div
                       key={oi.id}
@@ -404,9 +424,16 @@ const OrderEditModal = ({
                       }`}
                     >
                       <div className="min-w-0">
-                        <strong className="text-xs font-extrabold text-stone-900 dark:text-white block truncate">
-                          {oi.nameSnapshot || oi.menuItem?.name}
-                        </strong>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <strong className="text-xs font-extrabold text-stone-900 dark:text-white truncate">
+                            {oi.nameSnapshot || oi.menuItem?.name}
+                          </strong>
+                          {outOfStock ? (
+                            <span className="text-[9px] uppercase font-black px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-500">Out of stock</span>
+                          ) : maxStock !== null && maxStock <= 5 ? (
+                            <span className="text-[9px] uppercase font-black px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-500">Only {maxStock} left!</span>
+                          ) : null}
+                        </div>
                         <span className="text-[11px] font-semibold text-stone-500 dark:text-stone-400">
                           Current: {oi.quantity} × {formatPrice(oi.priceSnapshot)} • Status: {oi.prepStatus || 'PENDING'}
                         </span>
@@ -424,8 +451,9 @@ const OrderEditModal = ({
                         <span className="min-w-10 text-center text-xs font-black font-mono text-[#E85D2A]">+{extraQty}</span>
                         <button
                           type="button"
+                          disabled={outOfStock || atMaxStock}
                           onClick={() => adjustExistingItemQty(oi, 1)}
-                          className="w-8 h-8 rounded-lg bg-[#E85D2A] text-white flex items-center justify-center cursor-pointer"
+                          className="w-8 h-8 rounded-lg bg-[#E85D2A] text-white flex items-center justify-center disabled:opacity-30 cursor-pointer"
                           aria-label={`Add one more ${oi.nameSnapshot}`}
                         >
                           <Plus className="w-3.5 h-3.5" />
