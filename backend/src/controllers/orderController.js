@@ -319,6 +319,35 @@ const createOrder = async (req, res) => {
             throw err;
           }
 
+          // Daily limit check (date-wise)
+          if (menuItem.dailyLimit !== null && menuItem.dailyLimit !== undefined && menuItem.dailyLimit > 0) {
+            const startOfToday = new Date();
+            startOfToday.setHours(0, 0, 0, 0);
+            const todayAgg = await tx.orderItem.aggregate({
+              where: {
+                menuItemId: mId,
+                prepStatus: { not: 'CANCELLED' },
+                order: {
+                  createdAt: { gte: startOfToday },
+                  status: { notIn: ['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'] },
+                },
+              },
+              _sum: { quantity: true },
+            });
+            const soldToday = todayAgg._sum.quantity || 0;
+            const remainingDaily = Math.max(0, menuItem.dailyLimit - soldToday);
+            if (qty > remainingDaily) {
+              const err = new Error(
+                remainingDaily > 0
+                  ? `Only ${remainingDaily} portion${remainingDaily > 1 ? 's' : ''} remaining in today's daily limit for "${menuItem.name}".`
+                  : `Today's daily limit reached for "${menuItem.name}".`
+              );
+              err.code = remainingDaily > 0 ? 'INSUFFICIENT_STOCK' : 'ITEM_UNAVAILABLE';
+              err.itemName = menuItem.name;
+              throw err;
+            }
+          }
+
           // Rule 5: Calculate active pending unconfirmed orders under SELECT FOR UPDATE to prevent overselling
           const pendingAgg = await tx.orderItem.aggregate({
             where: {

@@ -35,6 +35,21 @@ const getAllItems = async (req, res) => {
       orderBy: { name: 'asc' }
     });
 
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todaySoldRows = await prisma.orderItem.groupBy({
+      by: ['menuItemId'],
+      where: {
+        prepStatus: { not: 'CANCELLED' },
+        order: {
+          createdAt: { gte: startOfToday },
+          status: { notIn: ['CANCELLED', 'REJECTED', 'PAYMENT_FAILED'] },
+        },
+      },
+      _sum: { quantity: true },
+    });
+    const soldTodayMap = new Map(todaySoldRows.map((r) => [r.menuItemId, r._sum.quantity || 0]));
+
     const enrichedItems = items.map(item => {
       let rawIngredientsAvailable = true;
       const outOfStockIngredients = [];
@@ -68,7 +83,11 @@ const getAllItems = async (req, res) => {
         : 0;
 
       const hasRecipes = item.recipeItems && item.recipeItems.length > 0;
-      const sellableStock = hasRecipes ? cookableStock : preparedStock;
+      const baseSellableStock = hasRecipes ? cookableStock : preparedStock;
+      const soldToday = soldTodayMap.get(item.id) || 0;
+      const hasDailyLimit = item.dailyLimit !== null && item.dailyLimit !== undefined && item.dailyLimit >= 0;
+      const remainingDailyLimit = hasDailyLimit ? Math.max(0, item.dailyLimit - soldToday) : null;
+      const sellableStock = hasDailyLimit ? Math.min(baseSellableStock, remainingDailyLimit) : baseSellableStock;
 
       const isAvailable = Boolean(item.isActive && sellableStock > 0);
 
@@ -76,6 +95,8 @@ const getAllItems = async (req, res) => {
         ...item,
         stock: sellableStock,
         sellableStock,
+        soldToday,
+        remainingDailyLimit,
         isAvailable,
         rawIngredientsAvailable,
       };
@@ -113,7 +134,7 @@ const getItemById = async (req, res) => {
   }
 };
 const createItem = async (req, res) => {
-  const { name, description, price, type, category, unit, groupName, stock, prepTime, imageUrl, isActive } = req.body;
+  const { name, description, price, type, category, unit, groupName, stock, dailyLimit, prepTime, imageUrl, isActive } = req.body;
   if (!name || price === undefined || !category) {
     return res.status(400).json({ error: 'Name, price, and category are required.' });
   }
@@ -129,6 +150,7 @@ const createItem = async (req, res) => {
         unit: unit || '1 No.',
         groupName: groupName || null,
         stock: stock !== undefined ? parseInt(stock, 10) : 0,
+        dailyLimit: dailyLimit !== undefined && dailyLimit !== '' && dailyLimit !== null && parseInt(dailyLimit, 10) > 0 ? parseInt(dailyLimit, 10) : null,
         prepTime: prepTime !== undefined ? parseInt(prepTime, 10) : 5,
         imageUrl: imageUrl || null,
         isActive: isActive !== undefined ? Boolean(isActive) : true
@@ -145,7 +167,7 @@ const createItem = async (req, res) => {
 
 const updateItem = async (req, res) => {
   const { id } = req.params;
-  const { name, description, price, type, category, unit, groupName, stock, prepTime, imageUrl, isActive } = req.body;
+  const { name, description, price, type, category, unit, groupName, stock, dailyLimit, prepTime, imageUrl, isActive } = req.body;
   try {
     const updateData = {};
     if (name !== undefined) updateData.name = name;
@@ -156,6 +178,10 @@ const updateItem = async (req, res) => {
     if (unit !== undefined) updateData.unit = unit;
     if (groupName !== undefined) updateData.groupName = groupName;
     if (stock !== undefined) updateData.stock = parseInt(stock, 10);
+    if (dailyLimit !== undefined) {
+      const parsedLimit = dailyLimit === '' || dailyLimit === null ? null : parseInt(dailyLimit, 10);
+      updateData.dailyLimit = parsedLimit !== null && !isNaN(parsedLimit) && parsedLimit >= 0 ? parsedLimit : null;
+    }
     if (req.body.addStock !== undefined) {
       const addVal = parseInt(req.body.addStock, 10);
       if (!isNaN(addVal) && addVal > 0) updateData.stock = { increment: addVal };

@@ -129,6 +129,7 @@ model MenuItem {
   unit        String?     @default("1 No.") // e.g. "250 gm", "500 gm", "1 No.", "1 Cup", "1 Box", "1 Plate"
   groupName   String?     // Groups variants together, e.g. "Chicken Biryani / Pulao"
   stock       Int         @default(0)
+  dailyLimit  Int?        // Optional per-day selling limit (null = unlimited)
   prepTime    Int         @default(5) // prep time in minutes
   imageUrl    String?
   isActive    Boolean     @default(true)

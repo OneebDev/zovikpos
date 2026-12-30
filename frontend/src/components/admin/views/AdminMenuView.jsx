@@ -1,4 +1,4 @@
-﻿import ThemedSelect from '../../common/ThemedSelect';
+import ThemedSelect from '../../common/ThemedSelect';
 import { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -14,6 +14,7 @@ import {
   Upload,
   Image as ImageIcon,
   AlertTriangle,
+  AlertCircle,
   RefreshCw,
   Layers,
 } from 'lucide-react';
@@ -289,6 +290,7 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
     prepTime: '10',
     description: '',
     stock: '50',
+    dailyLimit: '',
     isAvailable: true,
     imageUrl: '',
     variants: [
@@ -356,6 +358,7 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
       groupName: isCustomGrp ? 'CUSTOM' : groupKey,
       customGroup: isCustomGrp ? groupKey : '',
       prepTime: String(primary.prepTime ?? '10'),
+      dailyLimit: primary.dailyLimit ? String(primary.dailyLimit) : '',
       description: primary.description || '',
       stock: String(primary.stock ?? '50'),
       isAvailable: primary.isAvailable !== false && primary.isActive !== false,
@@ -365,6 +368,7 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
         ...parseVariantLabel(v.unit),
         price: String(v.price ?? ''),
         prepTime: String(v.prepTime ?? primary.prepTime ?? '10'),
+        dailyLimit: v.dailyLimit ? String(v.dailyLimit) : '',
         stock: String(v.stock ?? primary.stock ?? '50'),
       })),
     });
@@ -524,6 +528,7 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
           unit: effectiveUnit || '1 No.',
           groupName: effectiveGroupName,
           prepTime: parseInt(v.prepTime ?? formData.prepTime, 10) || 10,
+          dailyLimit: (v.dailyLimit !== undefined && v.dailyLimit !== '') ? parseInt(v.dailyLimit, 10) : (formData.dailyLimit ? parseInt(formData.dailyLimit, 10) : null),
           description: formData.description?.trim() || null,
           stock: parseInt(v.stock ?? formData.stock, 10) || 0,
           isActive: formData.isAvailable,
@@ -548,6 +553,16 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
       if (showToast) showToast(err.response?.data?.error || 'Failed to save menu items.', 'error');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleSoldOut = async (item) => {
+    const isCurrentlySoldOut = item.dailyLimit === 0;
+    try {
+      await api.put(`/menu/${item.id}`, { dailyLimit: isCurrentlySoldOut ? null : 0 });
+      fetchMenu();
+    } catch (err) {
+      console.error('Toggle sold out failed:', err);
     }
   };
 
@@ -894,7 +909,7 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                     return (
                       <div
                         key={v.id}
-                        className={`admin-menu-variant-row flex min-w-0 flex-wrap items-center justify-between gap-2 p-2 sm:p-2.5 rounded-xl border transition-all ${
+                        className={`admin-menu-variant-row flex min-w-0 flex-nowrap items-center justify-between gap-2 p-2 sm:p-2.5 rounded-xl border transition-all ${
                           isVActive
                             ? 'bg-[var(--bg-color)] border-[var(--border-color)]'
                             : 'bg-rose-500/5 border-rose-500/20 opacity-70'
@@ -934,6 +949,18 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isVActive ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}`} />
                             <span className="hidden xs:inline sm:inline">{isVActive ? 'Available' : 'Unavailable'}</span>
                             <span className="xs:hidden sm:hidden">{isVActive ? 'Avail' : 'Off'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSoldOut(v)}
+                            className={`p-1 rounded-lg transition-all cursor-pointer icon-btn ${
+                              v.dailyLimit === 0
+                                ? 'bg-amber-500/20 text-amber-400'
+                                : 'text-[var(--text-muted)] hover:bg-amber-500/10 hover:text-amber-400'
+                            }`}
+                            title={v.dailyLimit === 0 ? 'Unmark Sold Out' : 'Mark Sold Out (keep card visible)'}
+                          >
+                            <AlertCircle className="w-3.5 h-3.5" />
                           </button>
                           <button
                             onClick={() => handleOpenEditSingleVariant(v)}
@@ -1174,7 +1201,7 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                     const labelErrorId = `variant-label-error-${idx}`;
                     const quantityUnit = NUMERIC_UNITS.includes(v.unit);
                     return (
-                      <div key={idx} className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 p-2 bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg sm:grid-cols-[minmax(0,1.2fr)_6rem_4.5rem_4.5rem_auto]">
+                      <div key={idx} className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 p-2 bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg sm:grid-cols-[minmax(0,1.2fr)_5.5rem_4rem_4rem_4rem_auto] items-end">
                         <div className="col-span-2 min-w-0 sm:col-span-1">
                           <div className="flex min-w-0 items-start gap-2">
                             {quantityUnit && (
@@ -1256,6 +1283,7 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                         </div>
 
                         <div className="min-w-0 space-y-0.5">
+                          <span className="block text-[9px] font-bold uppercase text-[var(--text-muted)]">Prep (m)</span>
                           <input
                             type="number"
                             step="1"
@@ -1270,6 +1298,7 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                         </div>
 
                         <div className="min-w-0 space-y-0.5">
+                          <span className="block text-[9px] font-bold uppercase text-[var(--text-muted)]">Stock</span>
                           <input
                             type="number"
                             step="1"
@@ -1279,6 +1308,21 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                             placeholder="Stock"
                             aria-label="Daily prepared stock"
                             title="Daily prepared stock / portions"
+                            className="h-11 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-color)] px-2 text-xs font-mono text-[var(--text-main)] outline-none focus-visible:border-orange-500 focus-visible:ring-2 focus-visible:ring-orange-500/35"
+                          />
+                        </div>
+
+                        <div className="min-w-0 space-y-0.5">
+                          <span className="block text-[9px] font-bold uppercase text-[var(--text-muted)]">Limit</span>
+                          <input
+                            type="number"
+                            step="1"
+                            min="1"
+                            value={v.dailyLimit ?? ''}
+                            onChange={(event) => handleVariantChange(idx, 'dailyLimit', event.target.value ? Math.floor(Math.abs(Number(event.target.value))) : '')}
+                            placeholder="Limit"
+                            aria-label="Portion daily limit"
+                            title="Portion daily selling limit (optional)"
                             className="h-11 w-full rounded-lg border border-[var(--border-color)] bg-[var(--bg-color)] px-2 text-xs font-mono text-[var(--text-main)] outline-none focus-visible:border-orange-500 focus-visible:ring-2 focus-visible:ring-orange-500/35"
                           />
                         </div>
@@ -1300,8 +1344,8 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                 </div>
               </div>
 
-              {/* Prep Time & Stock */}
-              <div className="grid grid-cols-2 gap-3">
+              {/* Prep Time, Stock & Daily Limit */}
+              <div className="grid grid-cols-3 gap-3">
                 <div>
                   <label className="block font-bold text-[var(--text-muted)] uppercase text-[10px] mb-1">Prep Time (mins)</label>
                   <input
@@ -1321,6 +1365,18 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                     min="0"
                     value={formData.stock}
                     onChange={(e) => setFormData({ ...formData, stock: e.target.value ? Math.floor(Math.abs(Number(e.target.value))) : '' })}
+                    className="w-full px-3 py-1.5 bg-[var(--bg-color)] border border-[var(--border-color)] rounded-lg text-xs text-[var(--text-main)] focus:outline-none focus:border-orange-500 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-[var(--text-muted)] uppercase text-[10px] mb-1">Daily Limit</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    placeholder="Unlimited"
+                    value={formData.dailyLimit}
+                    onChange={(e) => setFormData({ ...formData, dailyLimit: e.target.value ? Math.floor(Math.abs(Number(e.target.value))) : '' })}
                     className="w-full px-3 py-1.5 bg-[var(--bg-color)] border border-[var(--border-color)] rounded-lg text-xs text-[var(--text-main)] focus:outline-none focus:border-orange-500 font-mono"
                   />
                 </div>
