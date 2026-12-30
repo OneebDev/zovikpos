@@ -133,6 +133,7 @@ model MenuItem {
   prepTime    Int         @default(5) // prep time in minutes
   imageUrl    String?
   isActive    Boolean     @default(true)
+  isSoldOut   Boolean     @default(false) // Keeps card visible on customer menu as Sold Out without changing dailyLimit
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
   orderItems  OrderItem[]

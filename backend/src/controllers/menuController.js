@@ -87,9 +87,9 @@ const getAllItems = async (req, res) => {
       const soldToday = soldTodayMap.get(item.id) || 0;
       const hasDailyLimit = item.dailyLimit !== null && item.dailyLimit !== undefined && item.dailyLimit >= 0;
       const remainingDailyLimit = hasDailyLimit ? Math.max(0, item.dailyLimit - soldToday) : null;
-      const sellableStock = hasDailyLimit ? Math.min(baseSellableStock, remainingDailyLimit) : baseSellableStock;
+      const sellableStock = item.isSoldOut ? 0 : (hasDailyLimit ? Math.min(baseSellableStock, remainingDailyLimit) : baseSellableStock);
 
-      const isAvailable = Boolean(item.isActive && sellableStock > 0);
+      const isAvailable = Boolean(item.isActive && !item.isSoldOut && sellableStock > 0);
 
       const result = {
         ...item,
@@ -167,7 +167,7 @@ const createItem = async (req, res) => {
 
 const updateItem = async (req, res) => {
   const { id } = req.params;
-  const { name, description, price, type, category, unit, groupName, stock, dailyLimit, prepTime, imageUrl, isActive } = req.body;
+  const { name, description, price, type, category, unit, groupName, stock, dailyLimit, prepTime, imageUrl, isActive, isSoldOut } = req.body;
   try {
     const updateData = {};
     if (name !== undefined) updateData.name = name;
@@ -189,6 +189,7 @@ const updateItem = async (req, res) => {
     if (prepTime !== undefined) updateData.prepTime = parseInt(prepTime, 10);
     if (imageUrl !== undefined) updateData.imageUrl = imageUrl || null;
     if (isActive !== undefined) updateData.isActive = isActive;
+    if (isSoldOut !== undefined) updateData.isSoldOut = Boolean(isSoldOut);
 
     // If image is being replaced, delete the old one from storage
     if (imageUrl !== undefined) {

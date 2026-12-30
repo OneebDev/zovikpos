@@ -557,9 +557,9 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
   };
 
   const handleToggleSoldOut = async (item) => {
-    const isCurrentlySoldOut = item.dailyLimit === 0;
+    const isCurrentlySoldOut = Boolean(item.isSoldOut);
     try {
-      await api.put(`/menu/${item.id}`, { dailyLimit: isCurrentlySoldOut ? null : 0 });
+      await api.put(`/menu/${item.id}`, { isSoldOut: !isCurrentlySoldOut });
       fetchMenu();
     } catch (err) {
       console.error('Toggle sold out failed:', err);
@@ -954,11 +954,11 @@ const AdminMenuView = ({ inventory = [], onRefresh, showToast }) => {
                             type="button"
                             onClick={() => handleToggleSoldOut(v)}
                             className={`p-1 rounded-lg transition-all cursor-pointer icon-btn ${
-                              v.dailyLimit === 0
+                              v.isSoldOut
                                 ? 'bg-amber-500/20 text-amber-400'
                                 : 'text-[var(--text-muted)] hover:bg-amber-500/10 hover:text-amber-400'
                             }`}
-                            title={v.dailyLimit === 0 ? 'Unmark Sold Out' : 'Mark Sold Out (keep card visible)'}
+                            title={v.isSoldOut ? 'Unmark Sold Out' : 'Mark Sold Out (keep card visible)'}
                           >
                             <AlertCircle className="w-3.5 h-3.5" />
                           </button>
